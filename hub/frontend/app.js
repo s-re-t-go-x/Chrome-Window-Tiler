@@ -148,14 +148,18 @@ function attachHandleDrag(card, handle, onDragStart) {
   handle.addEventListener('mousedown', () => { card.draggable = true; });
   handle.addEventListener('mouseup', () => { card.draggable = false; });
   card.addEventListener('dragstart', (e) => {
+    if (e.target !== card) return;
     if (!card.draggable) {
       e.preventDefault();
       return;
     }
+    e.stopPropagation();
     onDragStart(e);
     card.classList.add('dragging');
   });
-  card.addEventListener('dragend', () => {
+  card.addEventListener('dragend', (e) => {
+    if (e.target !== card) return;
+    e.stopPropagation();
     card.draggable = false;
     clearAllDragStates();
   });
@@ -911,9 +915,8 @@ function bindUnitDropHandlers(el, unit, currentZoneId, currentZoneUnits, isGrid)
     e.preventDefault();
     e.stopPropagation();
     const isBefore = el.classList.contains('drop-before');
-    el.classList.remove('drop-before', 'drop-after');
-
     const draggedId = state.dragUnit.unitId;
+    clearAllDragStates();
     if (draggedId === unit.id) return;
 
     const ids = currentZoneUnits.map((u) => u.id).filter((id) => id !== draggedId);
@@ -956,17 +959,16 @@ function createZoneUnitGridCard(unit, idx, currentZoneId, currentZoneUnits) {
   card.draggable = true;
 
   card.addEventListener('dragstart', (e) => {
+    e.stopPropagation();
+    clearAllDragStates();
     state.dragUnit = { unitId: unit.id, sourceZoneId: currentZoneId };
     e.dataTransfer.effectAllowed = 'move';
     e.dataTransfer.setData('text/plain', unit.id);
     card.classList.add('dragging');
   });
-  card.addEventListener('dragend', () => {
-    card.classList.remove('dragging');
-    state.dragUnit = null;
-    document.querySelectorAll('.drop-before, .drop-after, .drag-over').forEach((el) => {
-      el.classList.remove('drop-before', 'drop-after', 'drag-over');
-    });
+  card.addEventListener('dragend', (e) => {
+    e.stopPropagation();
+    clearAllDragStates();
   });
 
   bindUnitDropHandlers(card, unit, currentZoneId, currentZoneUnits, true);
@@ -1059,6 +1061,7 @@ function createZoneUnitRow(unit, currentZoneId, currentZoneUnits) {
   handle.appendChild(createGripIcon());
 
   attachHandleDrag(row, handle, (e) => {
+    clearAllDragStates();
     state.dragUnit = { unitId: unit.id, sourceZoneId: currentZoneId };
     e.dataTransfer.effectAllowed = 'move';
     e.dataTransfer.setData('text/plain', unit.id);
@@ -1334,7 +1337,8 @@ function renderZones() {
             e.dataTransfer.setData('text/plain', `${ps.uid}@${z.id}`);
             chip.classList.add('dragging');
           });
-          chip.addEventListener('dragend', () => {
+          chip.addEventListener('dragend', (e) => {
+            e.stopPropagation();
             clearAllDragStates();
           });
         } else {
@@ -1345,17 +1349,20 @@ function renderZones() {
       card.appendChild(chipsRow);
     }
 
-    // Zone-level drop target: whole-zone merge / zone-profile-chip move / left-column whole-profile move / collapsed unit drop
-    const canAcceptZoneDrop = () => {
+    // Zone-level drop target: whole-zone merge / zone-profile-chip move / left-column whole-profile move / unit drop onto header or collapsed card
+    const canAcceptZoneDrop = (e) => {
       if (state.dragZoneId && state.dragZoneId !== z.id) return true;
       if (state.dragZoneProfile && state.dragZoneProfile.sourceZoneId !== z.id) return true;
       if (state.dragProfileUid) return true;
-      if (state.dragUnit && isCollapsed && state.dragUnit.sourceZoneId !== z.id) return true;
+      if (state.dragUnit && state.dragUnit.sourceZoneId !== z.id && (isCollapsed || !e?.target?.closest?.('.zone-unit-list'))) return true;
       return false;
     };
 
     card.addEventListener('dragover', (e) => {
-      if (!canAcceptZoneDrop()) return;
+      if (!canAcceptZoneDrop(e)) {
+        card.classList.remove('zone-drop-merge');
+        return;
+      }
       e.preventDefault();
       card.classList.add('zone-drop-merge');
     });
@@ -1365,7 +1372,7 @@ function renderZones() {
       }
     });
     card.addEventListener('drop', async (e) => {
-      if (!canAcceptZoneDrop()) return;
+      if (!canAcceptZoneDrop(e)) return;
       e.preventDefault();
       e.stopPropagation();
       card.classList.remove('zone-drop-merge');
@@ -1450,7 +1457,7 @@ function renderZones() {
         return;
       }
 
-      if (state.dragUnit && isCollapsed && state.dragUnit.sourceZoneId !== z.id) {
+      if (state.dragUnit && state.dragUnit.sourceZoneId !== z.id) {
         const draggedId = state.dragUnit.unitId;
         clearAllDragStates();
         const ids = (zp.units || []).map((u) => u.id).filter((id) => id !== draggedId);
@@ -1520,8 +1527,10 @@ function renderZones() {
         if (!state.dragUnit) return;
         e.preventDefault();
         e.stopPropagation();
-        const ids = (zp.units || []).map((u) => u.id).filter((id) => id !== state.dragUnit.unitId);
-        ids.push(state.dragUnit.unitId);
+        const draggedId = state.dragUnit.unitId;
+        clearAllDragStates();
+        const ids = (zp.units || []).map((u) => u.id).filter((id) => id !== draggedId);
+        ids.push(draggedId);
         try {
           const view = await callHub('ReorderZoneUnits', z.id, ids);
           applyIncomingView(view);
