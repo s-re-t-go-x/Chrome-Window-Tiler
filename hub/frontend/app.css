@@ -966,6 +966,64 @@ html, body {
   gap: 7px;
 }
 
+.drawer-subbar {
+  padding: 7px 16px;
+  border-bottom: 1px solid var(--border);
+  background: var(--surface);
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.drawer-subbar-hint {
+  font-size: 12px;
+  color: var(--text-muted);
+}
+
+.drawer-tool-panel {
+  padding: 10px 16px;
+  border-bottom: 1px solid var(--border);
+  background: var(--primary-soft);
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.copy-select-all {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  font-size: 12px;
+  color: var(--text);
+  cursor: pointer;
+  white-space: nowrap;
+}
+
+.copy-target-list {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  max-height: 120px;
+  overflow-y: auto;
+}
+
+.copy-target-item {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 3px 8px;
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--border);
+  background: var(--surface);
+  font-size: 12px;
+  cursor: pointer;
+}
+
+.copy-target-item:hover {
+  border-color: var(--primary-border);
+}
+
 .batch-row { display: flex; align-items: center; gap: 6px; }
 .batch-footer { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
 .batch-preview-line { font-size: 12px; color: var(--text-muted); }

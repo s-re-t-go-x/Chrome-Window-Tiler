@@ -6,6 +6,9 @@ const state = {
   zoneViewMode: localStorage.getItem('hub_zone_view_mode') === 'list' ? 'list' : 'grid',
   drawerProfileUid: null,
   showBatchBox: false,
+  showCopyPanel: false,
+  showIOPanel: false,
+  importedBundleEntries: [],
   dragUnit: null, // { unitId, sourceZoneId }
   dragProfileUid: null,
   busy: false
@@ -13,6 +16,7 @@ const state = {
 
 const els = {
   onlineSummaryPill: document.getElementById('onlineSummaryPill'),
+  btnExportAllZip: document.getElementById('btnExportAllZip'),
   btnCaptureDesktop: document.getElementById('btnCaptureDesktop'),
   btnAddZone: document.getElementById('btnAddZone'),
   btnViewGrid: document.getElementById('btnViewGrid'),
@@ -46,6 +50,26 @@ const els = {
   btnPresetRenameSave: document.getElementById('btnPresetRenameSave'),
   btnPresetRenameCancel: document.getElementById('btnPresetRenameCancel'),
   btnDrawerCapture: document.getElementById('btnDrawerCapture'),
+  btnDrawerCopyConfig: document.getElementById('btnDrawerCopyConfig'),
+  btnDrawerIO: document.getElementById('btnDrawerIO'),
+
+  drawerCopyPanel: document.getElementById('drawerCopyPanel'),
+  copyConfigMode: document.getElementById('copyConfigMode'),
+  copySelectAll: document.getElementById('copySelectAll'),
+  copyTargetList: document.getElementById('copyTargetList'),
+  btnCopyCancel: document.getElementById('btnCopyCancel'),
+  btnCopyApply: document.getElementById('btnCopyApply'),
+
+  drawerIOPanel: document.getElementById('drawerIOPanel'),
+  btnDrawerExportJson: document.getElementById('btnDrawerExportJson'),
+  btnDrawerCopyJson: document.getElementById('btnDrawerCopyJson'),
+  btnDrawerPickImportFile: document.getElementById('btnDrawerPickImportFile'),
+  drawerImportFileInput: document.getElementById('drawerImportFileInput'),
+  drawerImportPickRow: document.getElementById('drawerImportPickRow'),
+  drawerImportProfileSelect: document.getElementById('drawerImportProfileSelect'),
+  drawerIOJsonText: document.getElementById('drawerIOJsonText'),
+  btnDrawerIOCancel: document.getElementById('btnDrawerIOCancel'),
+  btnDrawerImportApply: document.getElementById('btnDrawerImportApply'),
 
   drawerIndCount: document.getElementById('drawerIndCount'),
   btnDrawerBatch: document.getElementById('btnDrawerBatch'),
@@ -1396,15 +1420,59 @@ function renderPreview() {
 
 // ---------------- Right Slide-over Drawer (Single Profile URL Editor) ----------------
 
+function downloadBlob(blob, fileName) {
+  const url = URL.createObjectURL(blob);
+  const a = document.createElement('a');
+  a.href = url;
+  a.download = fileName;
+  document.body.appendChild(a);
+  a.click();
+  a.remove();
+  setTimeout(() => URL.revokeObjectURL(url), 1000);
+}
+
+function base64ToBlob(base64, mimeType) {
+  const binary = atob(base64);
+  const bytes = new Uint8Array(binary.length);
+  for (let i = 0; i < binary.length; i++) {
+    bytes[i] = binary.charCodeAt(i);
+  }
+  return new Blob([bytes], { type: mimeType });
+}
+
+function arrayBufferToBase64(buf) {
+  const bytes = new Uint8Array(buf);
+  const chunks = [];
+  const chunkSize = 0x8000;
+  for (let i = 0; i < bytes.length; i += chunkSize) {
+    chunks.push(String.fromCharCode(...bytes.subarray(i, i + chunkSize)));
+  }
+  return btoa(chunks.join(''));
+}
+
+function sanitizeFileName(name, fallback = 'profile') {
+  const cleaned = String(name || '')
+    .trim()
+    .replace(/[\\/:*?"<>|\x00-\x1f]/g, '_')
+    .replace(/^[.\s]+|[.\s]+$/g, '');
+  return cleaned || fallback;
+}
+
 function openDrawer(profileUid) {
   state.drawerProfileUid = profileUid;
   state.showBatchBox = false;
+  state.showCopyPanel = false;
+  state.showIOPanel = false;
+  state.importedBundleEntries = [];
   renderDrawer();
 }
 
 function closeDrawer() {
   state.drawerProfileUid = null;
   state.showBatchBox = false;
+  state.showCopyPanel = false;
+  state.showIOPanel = false;
+  state.importedBundleEntries = [];
   renderDrawer();
 }
 
@@ -1441,6 +1509,70 @@ function populateDrawerTemplates(profile, selectedId = null) {
   els.batchTemplatePattern.value = active?.pattern || '';
 }
 
+function renderDrawerCopyPanel(profile) {
+  const prevChecked = new Set(
+    Array.from(els.copyTargetList.querySelectorAll('input[type="checkbox"]:checked')).map((el) => el.value)
+  );
+  const others = (state.view?.profiles || []).filter((p) => p.uid !== profile.uid);
+  els.copyTargetList.innerHTML = '';
+
+  if (others.length === 0) {
+    const empty = document.createElement('span');
+    empty.className = 'drawer-subbar-hint';
+    empty.textContent = '当前没有其他在线 Profile';
+    els.copyTargetList.appendChild(empty);
+    els.copySelectAll.checked = false;
+    els.copySelectAll.disabled = true;
+    els.btnCopyApply.disabled = true;
+    return;
+  }
+
+  els.copySelectAll.disabled = false;
+  els.btnCopyApply.disabled = false;
+  for (const p of others) {
+    const lbl = document.createElement('label');
+    lbl.className = 'copy-target-item';
+    const cb = document.createElement('input');
+    cb.type = 'checkbox';
+    cb.value = p.uid;
+    cb.checked = prevChecked.has(p.uid);
+    cb.addEventListener('change', () => {
+      const boxes = Array.from(els.copyTargetList.querySelectorAll('input[type="checkbox"]'));
+      els.copySelectAll.checked = boxes.length > 0 && boxes.every((b) => b.checked);
+    });
+    const dot = document.createElement('span');
+    dot.className = 'color-dot';
+    dot.style.background = p.color;
+    const text = document.createElement('span');
+    text.textContent = p.paused ? `${p.alias} (已断开)` : p.alias;
+    lbl.append(cb, dot, text);
+    els.copyTargetList.appendChild(lbl);
+  }
+  const boxes = Array.from(els.copyTargetList.querySelectorAll('input[type="checkbox"]'));
+  els.copySelectAll.checked = boxes.length > 0 && boxes.every((b) => b.checked);
+  const isOverwrite = els.copyConfigMode.value === 'overwriteAll';
+  els.btnCopyApply.textContent = isOverwrite ? '确认全量覆盖' : '确认复制';
+  els.btnCopyApply.classList.toggle('btn-danger-hover', isOverwrite);
+}
+
+function populateImportBundlePicker(entries) {
+  state.importedBundleEntries = Array.isArray(entries) ? entries : [];
+  els.drawerImportProfileSelect.innerHTML = '';
+  if (state.importedBundleEntries.length === 0) {
+    els.drawerImportPickRow.classList.add('hidden');
+    return;
+  }
+  state.importedBundleEntries.forEach((entry, idx) => {
+    const opt = document.createElement('option');
+    opt.value = String(idx);
+    const presetCount = entry.workspace?.presets?.length || 0;
+    opt.textContent = `${entry.alias || `配置 ${idx + 1}`} (${presetCount} 个方案)`;
+    els.drawerImportProfileSelect.appendChild(opt);
+  });
+  els.drawerImportPickRow.classList.remove('hidden');
+  els.drawerIOJsonText.value = JSON.stringify(state.importedBundleEntries[0].workspace, null, 2);
+}
+
 function updateDrawerBatchPreview() {
   const entries = expandBatchEntries(els.batchInputText.value, els.batchTemplatePattern.value);
   els.batchPreviewLine.textContent =
@@ -1459,6 +1591,15 @@ function renderDrawer() {
   els.profileDrawer.classList.remove('hidden');
   els.drawerDot.style.background = profile.color;
   els.drawerAlias.textContent = profile.alias;
+
+  els.drawerCopyPanel.classList.toggle('hidden', !state.showCopyPanel);
+  if (state.showCopyPanel) {
+    renderDrawerCopyPanel(profile);
+  }
+  els.drawerIOPanel.classList.toggle('hidden', !state.showIOPanel);
+  if (state.showIOPanel) {
+    els.drawerImportPickRow.classList.toggle('hidden', state.importedBundleEntries.length === 0);
+  }
 
   const presets = profile.workspace.presets || [];
   const preset = getActivePreset(profile);
@@ -1721,6 +1862,15 @@ function bindEvents() {
   els.btnViewGrid?.addEventListener('click', () => setZoneViewMode('grid'));
   els.btnViewList?.addEventListener('click', () => setZoneViewMode('list'));
 
+  els.btnExportAllZip.addEventListener('click', () => {
+    runBusyAction(els.btnExportAllZip, async () => {
+      const res = await callHub('ExportAllProfilesZip');
+      const blob = base64ToBlob(res.base64Data, 'application/zip');
+      downloadBlob(blob, res.fileName || 'tiler-hub-backup.zip');
+      showToast(`已导出 ${res.profileCount} 个在线 Profile 配置包`);
+    });
+  });
+
   els.btnCaptureDesktop.addEventListener('click', () => {
     runBusyAction(els.btnCaptureDesktop, async () => {
       const res = await callHub('CaptureDesktopLayout');
@@ -1851,6 +2001,154 @@ function bindEvents() {
       const view = await callHub('CaptureProfile', profile.uid);
       applyIncomingView(view);
       showToast(`已捕获「${profile.alias}」当前窗口`);
+    } catch (err) {
+      showToast(err?.message || String(err), true);
+    }
+  });
+
+  // Cross-profile config copy panel
+  els.btnDrawerCopyConfig.addEventListener('click', () => {
+    state.showCopyPanel = !state.showCopyPanel;
+    if (state.showCopyPanel) state.showIOPanel = false;
+    renderDrawer();
+  });
+  els.btnCopyCancel.addEventListener('click', () => {
+    state.showCopyPanel = false;
+    renderDrawer();
+  });
+  els.copyConfigMode.addEventListener('change', () => {
+    const profile = getDrawerProfile();
+    if (profile) renderDrawerCopyPanel(profile);
+  });
+  els.copySelectAll.addEventListener('change', () => {
+    const checked = els.copySelectAll.checked;
+    els.copyTargetList.querySelectorAll('input[type="checkbox"]').forEach((cb) => {
+      cb.checked = checked;
+    });
+  });
+  els.btnCopyApply.addEventListener('click', async () => {
+    const profile = getDrawerProfile();
+    if (!profile) return;
+    const targetUIDs = Array.from(
+      els.copyTargetList.querySelectorAll('input[type="checkbox"]:checked')
+    ).map((cb) => cb.value);
+    if (targetUIDs.length === 0) {
+      showToast('请先勾选至少一个目标 Profile', true);
+      return;
+    }
+    const mode = els.copyConfigMode.value;
+    if (
+      mode === 'overwriteAll' &&
+      !window.confirm(`确定要用「${profile.alias}」的整套配置覆盖所选 ${targetUIDs.length} 个 Profile 的全部方案与网址吗？`)
+    ) {
+      return;
+    }
+    try {
+      const res = await callHub('CopyProfileConfig', profile.uid, targetUIDs, mode);
+      showToast(res.message, !res.ok);
+      state.showCopyPanel = false;
+      renderDrawer();
+    } catch (err) {
+      showToast(err?.message || String(err), true);
+    }
+  });
+
+  // Single-profile JSON / ZIP import & export panel
+  els.btnDrawerIO.addEventListener('click', () => {
+    const profile = getDrawerProfile();
+    state.showIOPanel = !state.showIOPanel;
+    if (state.showIOPanel) {
+      state.showCopyPanel = false;
+      state.importedBundleEntries = [];
+      els.drawerImportPickRow.classList.add('hidden');
+      if (profile) {
+        els.drawerIOJsonText.value = JSON.stringify(profile.workspace, null, 2);
+      }
+    }
+    renderDrawer();
+  });
+  els.btnDrawerIOCancel.addEventListener('click', () => {
+    state.showIOPanel = false;
+    state.importedBundleEntries = [];
+    renderDrawer();
+  });
+  els.btnDrawerExportJson.addEventListener('click', () => {
+    const profile = getDrawerProfile();
+    if (!profile) return;
+    const jsonText = JSON.stringify(profile.workspace, null, 2);
+    const blob = new Blob([jsonText], { type: 'application/json' });
+    downloadBlob(blob, `${sanitizeFileName(profile.alias, 'profile')}-config.json`);
+    showToast(`已导出「${profile.alias}」标准配置文件`);
+  });
+  els.btnDrawerCopyJson.addEventListener('click', async () => {
+    const profile = getDrawerProfile();
+    if (!profile) return;
+    const jsonText = JSON.stringify(profile.workspace, null, 2);
+    els.drawerIOJsonText.value = jsonText;
+    try {
+      await navigator.clipboard.writeText(jsonText);
+      showToast('已复制单号 JSON 配置到剪贴板');
+    } catch {
+      els.drawerIOJsonText.select();
+      document.execCommand('copy');
+      showToast('已复制单号 JSON 配置到剪贴板');
+    }
+  });
+  els.btnDrawerPickImportFile.addEventListener('click', () => {
+    els.drawerImportFileInput.value = '';
+    els.drawerImportFileInput.click();
+  });
+  els.drawerImportFileInput.addEventListener('change', async () => {
+    const file = els.drawerImportFileInput.files?.[0];
+    if (!file) return;
+    try {
+      if (file.name.toLowerCase().endsWith('.zip')) {
+        const buf = await file.arrayBuffer();
+        const b64 = arrayBufferToBase64(buf);
+        const entries = await callHub('ParseBackupZip', b64);
+        populateImportBundlePicker(entries);
+        showToast(`已读取 ZIP 备份中的 ${entries.length} 个 Profile，请选择后覆盖导入`);
+      } else {
+        const text = await file.text();
+        const parsed = JSON.parse(text);
+        if (parsed?.format === 'tiler-hub-backup' && Array.isArray(parsed.profiles) && parsed.profiles.length > 0) {
+          populateImportBundlePicker(parsed.profiles);
+          showToast(`已读取备份合集中的 ${parsed.profiles.length} 个 Profile`);
+        } else {
+          state.importedBundleEntries = [];
+          els.drawerImportPickRow.classList.add('hidden');
+          els.drawerIOJsonText.value = text;
+          showToast('已读取单号 JSON，点击「覆盖导入到此号」即可应用');
+        }
+      }
+    } catch (err) {
+      showToast(err?.message || String(err), true);
+    }
+  });
+  els.drawerImportProfileSelect.addEventListener('change', () => {
+    const idx = Number(els.drawerImportProfileSelect.value);
+    const entry = state.importedBundleEntries[idx];
+    if (entry?.workspace) {
+      els.drawerIOJsonText.value = JSON.stringify(entry.workspace, null, 2);
+    }
+  });
+  els.btnDrawerImportApply.addEventListener('click', async () => {
+    const profile = getDrawerProfile();
+    if (!profile) return;
+    const raw = els.drawerIOJsonText.value.trim();
+    if (!raw) {
+      showToast('请先粘贴或读取配置文件内容', true);
+      return;
+    }
+    if (!window.confirm(`确定要用当前 JSON 覆盖导入到「${profile.alias}」吗？（保留备注名与 Hub 排版区归属）`)) {
+      return;
+    }
+    try {
+      const view = await callHub('ImportProfileWorkspaceJSON', profile.uid, raw);
+      state.showIOPanel = false;
+      state.importedBundleEntries = [];
+      applyIncomingView(view);
+      showToast(`已成功导入配置到「${profile.alias}」`);
     } catch (err) {
       showToast(err?.message || String(err), true);
     }

@@ -153,3 +153,41 @@ func TestDefaultDisplayNameForRule(t *testing.T) {
 		t.Fatalf("expected explicit name to take precedence, got %q", got)
 	}
 }
+
+func TestClonePresetWithNewIDs(t *testing.T) {
+	locked := Rect{Left: 12, Top: 24, Width: 640, Height: 480}
+	src := Preset{
+		ID:                 "preset-orig",
+		Name:               "主力方案",
+		AnchorMode:         "lockedBounds",
+		LockedAnchorBounds: &locked,
+		IndependentSlots: []Slot{
+			{ID: "s1", Name: "A", URL: "https://a.com", Selected: BoolPtr(true)},
+			{ID: "s2", Name: "B", URL: "https://b.com", Selected: BoolPtr(false)},
+		},
+		Groups: []Group{
+			{
+				ID:       "g1",
+				Name:     "组1",
+				Selected: true,
+				Slots:    []Slot{{ID: "gs1", Name: "T1", URL: "https://t1.com"}},
+			},
+		},
+	}
+
+	existing := map[string]bool{"主力方案": true, "主力方案 (副本)": true}
+	cloned := ClonePresetWithNewIDs(src, existing)
+
+	if cloned.Name != "主力方案 (副本 2)" {
+		t.Fatalf("expected deduplicated name '主力方案 (副本 2)', got %q", cloned.Name)
+	}
+	if cloned.ID == src.ID || cloned.IndependentSlots[0].ID == "s1" || cloned.Groups[0].ID == "g1" || cloned.Groups[0].Slots[0].ID == "gs1" {
+		t.Fatalf("expected all cloned IDs to be regenerated")
+	}
+	if cloned.AnchorMode != "lockedBounds" || cloned.LockedAnchorBounds == nil || *cloned.LockedAnchorBounds != locked {
+		t.Fatalf("expected lockedBounds deep-copied, got %+v", cloned.LockedAnchorBounds)
+	}
+	if cloned.IndependentSlots[1].IsSelected() {
+		t.Fatalf("expected slot s2 selected=false preserved")
+	}
+}

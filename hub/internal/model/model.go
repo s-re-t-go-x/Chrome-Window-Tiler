@@ -5,6 +5,7 @@ import (
 	"encoding/hex"
 	"fmt"
 	"strings"
+	"sync/atomic"
 	"time"
 )
 
@@ -223,6 +224,35 @@ type HubStateView struct {
 type ZoneMutationResult struct {
 	State         HubStateView `json:"state"`
 	ActiveZoneKey string       `json:"activeZoneKey"`
+}
+
+type ExportZipResult struct {
+	FileName     string `json:"fileName"`
+	Base64Data   string `json:"base64Data"`
+	ProfileCount int    `json:"profileCount"`
+}
+
+type BackupProfileEntry struct {
+	UID       string    `json:"uid"`
+	Alias     string    `json:"alias"`
+	FileName  string    `json:"fileName"`
+	Workspace Workspace `json:"workspace"`
+}
+
+type HubBackupProfile struct {
+	UID       string    `json:"uid"`
+	Alias     string    `json:"alias"`
+	File      string    `json:"file"`
+	Workspace Workspace `json:"workspace"`
+	HubMeta   HubMeta   `json:"hubMeta"`
+}
+
+type HubBackupBundle struct {
+	Format     string                `json:"format"`
+	Version    int                   `json:"version"`
+	ExportedAt string                `json:"exportedAt"`
+	Global     GlobalDesktopSettings `json:"global"`
+	Profiles   []HubBackupProfile    `json:"profiles"`
 }
 
 type ToastPayload struct {
@@ -861,4 +891,77 @@ func ActivePreset(ws Workspace) Preset {
 		return ws.Presets[0]
 	}
 	return DefaultWorkspace().Presets[0]
+}
+
+var cloneIDSeq atomic.Uint64
+
+func nextCloneID(prefix string) string {
+	seq := cloneIDSeq.Add(1)
+	return fmt.Sprintf("%s-%d-%d", prefix, time.Now().UnixMilli()%100000000, seq)
+}
+
+// ClonePresetWithNewIDs deep-copies a Preset with fresh unique IDs and deduplicates Name against existingNames.
+func ClonePresetWithNewIDs(src Preset, existingNames map[string]bool) Preset {
+	baseName := strings.TrimSpace(src.Name)
+	if baseName == "" {
+		baseName = "方案"
+	}
+	name := baseName
+	if existingNames[name] {
+		cand := baseName + " (副本)"
+		idx := 2
+		for existingNames[cand] {
+			cand = fmt.Sprintf("%s (副本 %d)", baseName, idx)
+			idx++
+		}
+		name = cand
+	}
+
+	var locked *Rect
+	if IsValidBounds(src.LockedAnchorBounds) {
+		r := NormalizeRect(*src.LockedAnchorBounds)
+		locked = &r
+	}
+	anchorMode := "followActive"
+	if src.AnchorMode == "lockedBounds" && locked != nil {
+		anchorMode = "lockedBounds"
+	}
+
+	indSlots := make([]Slot, 0, len(src.IndependentSlots))
+	for _, s := range src.IndependentSlots {
+		sel := s.IsSelected()
+		indSlots = append(indSlots, Slot{
+			ID:       nextCloneID("slot"),
+			Name:     s.Name,
+			URL:      s.URL,
+			Selected: &sel,
+		})
+	}
+
+	groups := make([]Group, 0, len(src.Groups))
+	for _, g := range src.Groups {
+		gSlots := make([]Slot, 0, len(g.Slots))
+		for _, gs := range g.Slots {
+			gSlots = append(gSlots, Slot{
+				ID:   nextCloneID("gslot"),
+				Name: gs.Name,
+				URL:  gs.URL,
+			})
+		}
+		groups = append(groups, Group{
+			ID:       nextCloneID("grp"),
+			Name:     g.Name,
+			Selected: g.Selected,
+			Slots:    gSlots,
+		})
+	}
+
+	return Preset{
+		ID:                 nextCloneID("preset"),
+		Name:               name,
+		AnchorMode:         anchorMode,
+		LockedAnchorBounds: locked,
+		IndependentSlots:   indSlots,
+		Groups:             groups,
+	}
 }

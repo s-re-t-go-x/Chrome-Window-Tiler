@@ -1,8 +1,12 @@
 package main
 
 import (
+	"archive/zip"
+	"bytes"
 	"context"
+	"encoding/base64"
 	"encoding/json"
+	"io"
 	"path/filepath"
 	"strings"
 	"sync"
@@ -457,4 +461,214 @@ func TestHubServiceReorderProfilesSyncsMultiProfileZoneOrder(t *testing.T) {
 	}
 	mc1.mu.Unlock()
 	_ = mc2
+}
+
+func TestHubServiceExportAndParseBackupZip(t *testing.T) {
+	svc, srv, addr := setupTestHubService(t)
+
+	ws1 := model.Workspace{
+		Version:        2,
+		ActivePresetID: "pr1",
+		Presets: []model.Preset{{
+			ID:               "pr1",
+			Name:             "日常",
+			IndependentSlots: []model.Slot{{ID: "s1", Name: "A", URL: "https://a.com", Selected: model.BoolPtr(true)}},
+		}},
+	}
+	ws2 := model.Workspace{
+		Version:        2,
+		ActivePresetID: "pr2",
+		Presets: []model.Preset{{
+			ID:               "pr2",
+			Name:             "工作",
+			IndependentSlots: []model.Slot{{ID: "s2", Name: "B", URL: "https://b.com", Selected: model.BoolPtr(true)}},
+		}},
+	}
+
+	// Duplicate/illegal alias characters to test sanitization and dedupe
+	connectMockExt(t, srv, addr, "p1", ws1, model.HubMeta{Alias: "号:1/主", Placements: map[string]model.CarrierPlacement{}}, nil)
+	connectMockExt(t, srv, addr, "p2", ws2, model.HubMeta{Alias: "号:1/主", Placements: map[string]model.CarrierPlacement{}}, nil)
+
+	res, err := svc.ExportAllProfilesZip()
+	if err != nil {
+		t.Fatalf("ExportAllProfilesZip failed: %v", err)
+	}
+	if res.ProfileCount != 2 || !strings.HasSuffix(res.FileName, ".zip") || res.Base64Data == "" {
+		t.Fatalf("unexpected export zip result: %+v", res)
+	}
+
+	rawZip, err := base64.StdEncoding.DecodeString(res.Base64Data)
+	if err != nil {
+		t.Fatalf("decode base64 zip: %v", err)
+	}
+	zr, err := zip.NewReader(bytes.NewReader(rawZip), int64(len(rawZip)))
+	if err != nil {
+		t.Fatalf("open zip: %v", err)
+	}
+	names := map[string]bool{}
+	for _, f := range zr.File {
+		names[f.Name] = true
+		if f.Name == "profiles/号_1_主.json" {
+			rc, _ := f.Open()
+			b, _ := io.ReadAll(rc)
+			_ = rc.Close()
+			var parsed model.Workspace
+			if err := json.Unmarshal(b, &parsed); err != nil || len(parsed.Presets) != 1 {
+				t.Fatalf("expected valid standalone workspace JSON in %s, got %s", f.Name, string(b))
+			}
+		}
+	}
+	if !names["hub-backup.json"] || !names["profiles/号_1_主.json"] || !names["profiles/号_1_主_2.json"] {
+		t.Fatalf("unexpected zip entries: %+v", names)
+	}
+
+	entries, err := svc.ParseBackupZip(res.Base64Data)
+	if err != nil {
+		t.Fatalf("ParseBackupZip failed: %v", err)
+	}
+	if len(entries) != 2 || entries[0].Workspace.Presets[0].Name != "日常" || entries[1].Workspace.Presets[0].Name != "工作" {
+		t.Fatalf("unexpected parsed zip entries: %+v", entries)
+	}
+}
+
+func TestHubServiceCopyProfileConfigBothModesPreserveHubMeta(t *testing.T) {
+	svc, srv, addr := setupTestHubService(t)
+
+	srcWs := model.Workspace{
+		Version:        2,
+		ActivePresetID: "pr-src",
+		Presets: []model.Preset{
+			{
+				ID:               "pr-src",
+				Name:             "共享方案",
+				IndependentSlots: []model.Slot{{ID: "src1", Name: "S1", URL: "https://src.com", Selected: model.BoolPtr(true)}},
+			},
+			{
+				ID:               "pr-src-2",
+				Name:             "备用方案",
+				IndependentSlots: []model.Slot{{ID: "src2", Name: "S2", URL: "https://src2.com", Selected: model.BoolPtr(true)}},
+			},
+		},
+	}
+	dstWsAppend := model.Workspace{
+		Version:        2,
+		ActivePresetID: "pr-dst-a",
+		Presets: []model.Preset{{
+			ID:               "pr-dst-a",
+			Name:             "共享方案",
+			IndependentSlots: []model.Slot{{ID: "dst1", Name: "D1", URL: "https://dst.com", Selected: model.BoolPtr(true)}},
+		}},
+	}
+	dstWsOverwrite := model.Workspace{
+		Version:        2,
+		ActivePresetID: "pr-dst-b",
+		Presets: []model.Preset{{
+			ID:               "pr-dst-b",
+			Name:             "旧方案",
+			IndependentSlots: []model.Slot{{ID: "dst2", Name: "D2", URL: "https://old.com", Selected: model.BoolPtr(true)}},
+		}},
+	}
+
+	keepRule := model.ZoneRule{
+		Name:     "目标原区",
+		Anchor:   model.ZoneAnchor{Type: "monitorArea", DisplayIndex: 1, AreaPreset: "full"},
+		Strategy: model.ZoneStrategy{Type: "stack"},
+	}
+
+	connectMockExt(t, srv, addr, "src", srcWs, model.HubMeta{Alias: "母号", Placements: map[string]model.CarrierPlacement{}}, nil)
+	mcA := connectMockExt(t, srv, addr, "dstA", dstWsAppend, model.HubMeta{
+		Alias:      "目标A",
+		Placements: map[string]model.CarrierPlacement{"ind-dst1": {Zone: &keepRule, ZoneOrder: 0}},
+	}, nil)
+	mcB := connectMockExt(t, srv, addr, "dstB", dstWsOverwrite, model.HubMeta{
+		Alias:      "目标B",
+		Placements: map[string]model.CarrierPlacement{"ind-dst2": {Zone: &keepRule, ZoneOrder: 0}},
+	}, nil)
+
+	// 1. appendActivePreset mode
+	resAppend, err := svc.CopyProfileConfig("src", []string{"dstA"}, "appendActivePreset")
+	if err != nil || !resAppend.OK || resAppend.ProfileCount != 1 {
+		t.Fatalf("CopyProfileConfig appendActivePreset failed: %+v, err=%v", resAppend, err)
+	}
+	profA, _ := srv.GetProfile("dstA")
+	if len(profA.Workspace.Presets) != 2 || profA.Workspace.ActivePresetID != "pr-dst-a" {
+		t.Fatalf("expected 2 presets and activePresetId preserved on dstA, got %+v", profA.Workspace)
+	}
+	if profA.Workspace.Presets[1].Name != "共享方案 (副本)" || profA.Workspace.Presets[1].IndependentSlots[0].ID == "src1" {
+		t.Fatalf("expected cloned preset with deduplicated name and fresh IDs, got %+v", profA.Workspace.Presets[1])
+	}
+	if profA.HubMeta.Alias != "目标A" || profA.HubMeta.Placements["ind-dst1"].Zone.Name != "目标原区" {
+		t.Fatalf("expected HUB_META untouched on dstA, got %+v", profA.HubMeta)
+	}
+
+	// 2. overwriteAll mode
+	resOver, err := svc.CopyProfileConfig("src", []string{"dstB"}, "overwriteAll")
+	if err != nil || !resOver.OK || resOver.ProfileCount != 1 {
+		t.Fatalf("CopyProfileConfig overwriteAll failed: %+v, err=%v", resOver, err)
+	}
+	profB, _ := srv.GetProfile("dstB")
+	if len(profB.Workspace.Presets) != 2 || profB.Workspace.ActivePresetID != "pr-src" {
+		t.Fatalf("expected full src workspace copied to dstB, got %+v", profB.Workspace)
+	}
+	if profB.HubMeta.Alias != "目标B" || profB.HubMeta.Placements["ind-dst2"].Zone.Name != "目标原区" {
+		t.Fatalf("expected HUB_META untouched on dstB, got %+v", profB.HubMeta)
+	}
+
+	// Confirm SAVE_PROFILE_STATE never sent hubMeta
+	for _, mc := range []*mockExtClient{mcA, mcB} {
+		mc.mu.Lock()
+		for _, cmd := range mc.commands {
+			if cmd.CommandType == "SAVE_PROFILE_STATE" {
+				payload, _ := cmd.Payload.(map[string]any)
+				if _, hasMeta := payload["hubMeta"]; hasMeta {
+					t.Fatalf("CopyProfileConfig must never overwrite hubMeta")
+				}
+			}
+		}
+		mc.mu.Unlock()
+	}
+}
+
+func TestHubServiceImportProfileWorkspaceJSON(t *testing.T) {
+	svc, srv, addr := setupTestHubService(t)
+
+	wsInit := model.DefaultWorkspace()
+	keepRule := model.ZoneRule{
+		Name:     "原区",
+		Anchor:   model.ZoneAnchor{Type: "monitorArea", DisplayIndex: 0, AreaPreset: "full"},
+		Strategy: model.ZoneStrategy{Type: "grid", Cols: 2, Rows: 2},
+	}
+	connectMockExt(t, srv, addr, "p-imp", wsInit, model.HubMeta{
+		Alias:      "导入号",
+		Placements: map[string]model.CarrierPlacement{"ind-old": {Zone: &keepRule, ZoneOrder: 0}},
+	}, nil)
+
+	if _, err := svc.ImportProfileWorkspaceJSON("p-imp", `{"not":"valid"}`); err == nil {
+		t.Fatalf("expected error importing JSON without presets")
+	}
+
+	validJSON := `{
+  "version": 2,
+  "activePresetId": "p-new",
+  "presets": [
+    {
+      "id": "p-new",
+      "name": "新导入",
+      "anchorMode": "followActive",
+      "independentSlots": [{ "id": "ns1", "name": "页1", "url": "https://new.com", "selected": true }],
+      "groups": []
+    }
+  ]
+}`
+	view, err := svc.ImportProfileWorkspaceJSON("p-imp", validJSON)
+	if err != nil {
+		t.Fatalf("ImportProfileWorkspaceJSON failed: %v", err)
+	}
+	if len(view.Profiles) != 1 || view.Profiles[0].Workspace.Presets[0].Name != "新导入" {
+		t.Fatalf("unexpected imported workspace in view: %+v", view.Profiles)
+	}
+	pImp, _ := srv.GetProfile("p-imp")
+	if pImp.HubMeta.Alias != "导入号" || pImp.HubMeta.Placements["ind-old"].Zone.Name != "原区" {
+		t.Fatalf("expected HUB_META untouched on import, got %+v", pImp.HubMeta)
+	}
 }

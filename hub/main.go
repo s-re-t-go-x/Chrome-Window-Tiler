@@ -1,18 +1,22 @@
 package main
 
 import (
+	"archive/zip"
 	"bytes"
 	"context"
 	"embed"
+	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"image"
 	"image/color"
 	"image/png"
+	"io"
 	"io/fs"
 	"log"
 	"os"
+	"path"
 	"path/filepath"
 	"sort"
 	"strings"
@@ -953,6 +957,333 @@ func (s HubService) BroadcastTemplates(templates []model.URLTemplate) model.Glob
 		ProfileCount: okCount,
 		Errors:       errs,
 	}
+}
+
+func sanitizeBackupFileName(alias, fallback string) string {
+	var b strings.Builder
+	for _, r := range strings.TrimSpace(alias) {
+		switch {
+		case r < 0x20 || r == '\\' || r == '/' || r == ':' || r == '*' || r == '?' || r == '"' || r == '<' || r == '>' || r == '|':
+			b.WriteByte('_')
+		default:
+			b.WriteRune(r)
+		}
+	}
+	cleaned := strings.Trim(b.String(), ". ")
+	if cleaned == "" {
+		return fallback
+	}
+	return cleaned
+}
+
+func (s HubService) ExportAllProfilesZip() (model.ExportZipResult, error) {
+	settings := s.app.store.Snapshot()
+	profiles := s.app.relay.ProfilesSnapshot()
+	if len(profiles) == 0 {
+		return model.ExportZipResult{}, errors.New("当前没有在线的 Profile 可导出")
+	}
+	s.app.sortProfilesByOrder(profiles)
+
+	var buf bytes.Buffer
+	zw := zip.NewWriter(&buf)
+	usedNames := make(map[string]bool, len(profiles))
+	bundleProfiles := make([]model.HubBackupProfile, 0, len(profiles))
+
+	for idx, p := range profiles {
+		ws := model.NormalizeWorkspace(p.Workspace)
+		base := sanitizeBackupFileName(p.Alias, fmt.Sprintf("profile-%d", idx+1))
+		name := base
+		suffix := 2
+		for usedNames[strings.ToLower(name)] {
+			name = fmt.Sprintf("%s_%d", base, suffix)
+			suffix++
+		}
+		usedNames[strings.ToLower(name)] = true
+
+		relPath := "profiles/" + name + ".json"
+		rawWS, err := json.MarshalIndent(ws, "", "  ")
+		if err != nil {
+			_ = zw.Close()
+			return model.ExportZipResult{}, err
+		}
+		fw, err := zw.Create(relPath)
+		if err != nil {
+			_ = zw.Close()
+			return model.ExportZipResult{}, err
+		}
+		if _, err := fw.Write(rawWS); err != nil {
+			_ = zw.Close()
+			return model.ExportZipResult{}, err
+		}
+
+		metaCopy := p.HubMeta
+		if metaCopy.Placements == nil {
+			metaCopy.Placements = map[string]model.CarrierPlacement{}
+		}
+		bundleProfiles = append(bundleProfiles, model.HubBackupProfile{
+			UID:       p.UID,
+			Alias:     p.Alias,
+			File:      relPath,
+			Workspace: ws,
+			HubMeta:   metaCopy,
+		})
+	}
+
+	bundle := model.HubBackupBundle{
+		Format:     "tiler-hub-backup",
+		Version:    1,
+		ExportedAt: time.Now().Format(time.RFC3339),
+		Global:     settings.Global,
+		Profiles:   bundleProfiles,
+	}
+	rawBundle, err := json.MarshalIndent(bundle, "", "  ")
+	if err != nil {
+		_ = zw.Close()
+		return model.ExportZipResult{}, err
+	}
+	bw, err := zw.Create("hub-backup.json")
+	if err != nil {
+		_ = zw.Close()
+		return model.ExportZipResult{}, err
+	}
+	if _, err := bw.Write(rawBundle); err != nil {
+		_ = zw.Close()
+		return model.ExportZipResult{}, err
+	}
+	if err := zw.Close(); err != nil {
+		return model.ExportZipResult{}, err
+	}
+
+	return model.ExportZipResult{
+		FileName:     fmt.Sprintf("tiler-hub-backup-%s.zip", time.Now().Format("20060102-150405")),
+		Base64Data:   base64.StdEncoding.EncodeToString(buf.Bytes()),
+		ProfileCount: len(bundleProfiles),
+	}, nil
+}
+
+func (s HubService) ParseBackupZip(base64Data string) ([]model.BackupProfileEntry, error) {
+	const maxZipBytes = 20 << 20
+	const maxEntryBytes = 4 << 20
+
+	trimmed := strings.TrimSpace(base64Data)
+	if idx := strings.Index(trimmed, ","); idx >= 0 && strings.Contains(trimmed[:idx], "base64") {
+		trimmed = trimmed[idx+1:]
+	}
+	rawZip, err := base64.StdEncoding.DecodeString(trimmed)
+	if err != nil {
+		return nil, fmt.Errorf("解析 ZIP 数据失败: %w", err)
+	}
+	if len(rawZip) > maxZipBytes {
+		return nil, errors.New("ZIP 文件过大（超过 20MB 限制）")
+	}
+
+	zr, err := zip.NewReader(bytes.NewReader(rawZip), int64(len(rawZip)))
+	if err != nil {
+		return nil, fmt.Errorf("无法读取 ZIP 文件: %w", err)
+	}
+
+	readEntry := func(zf *zip.File) ([]byte, error) {
+		rc, err := zf.Open()
+		if err != nil {
+			return nil, err
+		}
+		defer rc.Close()
+		data, err := io.ReadAll(io.LimitReader(rc, maxEntryBytes+1))
+		if err != nil {
+			return nil, err
+		}
+		if len(data) > maxEntryBytes {
+			return nil, fmt.Errorf("文件 %s 体积过大", zf.Name)
+		}
+		return data, nil
+	}
+
+	for _, zf := range zr.File {
+		if path.Clean(zf.Name) == "hub-backup.json" {
+			data, err := readEntry(zf)
+			if err != nil {
+				return nil, err
+			}
+			var bundle model.HubBackupBundle
+			if err := json.Unmarshal(data, &bundle); err == nil && bundle.Format == "tiler-hub-backup" && len(bundle.Profiles) > 0 {
+				out := make([]model.BackupProfileEntry, 0, len(bundle.Profiles))
+				for i, bp := range bundle.Profiles {
+					if len(bp.Workspace.Presets) == 0 {
+						continue
+					}
+					alias := strings.TrimSpace(bp.Alias)
+					if alias == "" {
+						alias = fmt.Sprintf("配置 %d", i+1)
+					}
+					out = append(out, model.BackupProfileEntry{
+						UID:       bp.UID,
+						Alias:     alias,
+						FileName:  bp.File,
+						Workspace: model.NormalizeWorkspace(bp.Workspace),
+					})
+				}
+				if len(out) > 0 {
+					return out, nil
+				}
+			}
+		}
+	}
+
+	files := make([]*zip.File, 0, len(zr.File))
+	for _, zf := range zr.File {
+		if !zf.FileInfo().IsDir() && strings.HasSuffix(strings.ToLower(zf.Name), ".json") && path.Clean(zf.Name) != "hub-backup.json" {
+			files = append(files, zf)
+		}
+	}
+	sort.Slice(files, func(i, j int) bool {
+		return files[i].Name < files[j].Name
+	})
+
+	out := make([]model.BackupProfileEntry, 0, len(files))
+	for _, zf := range files {
+		data, err := readEntry(zf)
+		if err != nil {
+			continue
+		}
+		var ws model.Workspace
+		if err := json.Unmarshal(data, &ws); err != nil || len(ws.Presets) == 0 {
+			continue
+		}
+		base := strings.TrimSuffix(path.Base(zf.Name), path.Ext(zf.Name))
+		out = append(out, model.BackupProfileEntry{
+			Alias:     base,
+			FileName:  zf.Name,
+			Workspace: model.NormalizeWorkspace(ws),
+		})
+	}
+	if len(out) == 0 {
+		return nil, errors.New("ZIP 包中未找到有效的 Profile 配置文件")
+	}
+	return out, nil
+}
+
+func (s HubService) ImportProfileWorkspaceJSON(uid string, rawJSON string) (model.HubStateView, error) {
+	if _, ok := s.app.relay.GetProfile(uid); !ok {
+		return model.HubStateView{}, errors.New("Profile 已离线")
+	}
+	var parsed model.Workspace
+	if err := json.Unmarshal([]byte(rawJSON), &parsed); err != nil {
+		return model.HubStateView{}, fmt.Errorf("JSON 解析失败: %w", err)
+	}
+	if len(parsed.Presets) == 0 {
+		return model.HubStateView{}, errors.New("配置 JSON 中缺少有效的方案列表（presets）")
+	}
+	norm := model.NormalizeWorkspace(parsed)
+	if err := s.app.pushProfileStateSync(uid, &norm, nil); err != nil {
+		return model.HubStateView{}, fmt.Errorf("导入配置失败（扩展未确认）: %w", err)
+	}
+	s.app.relay.UpdateProfileLocal(uid, func(p *model.LiveProfile) {
+		p.Workspace = norm
+	})
+	view := s.app.buildStateView()
+	_ = stateEvent.Broadcast(view)
+	return view, nil
+}
+
+func (s HubService) CopyProfileConfig(sourceUID string, targetUIDs []string, mode string) (model.GlobalActionResult, error) {
+	srcProf, ok := s.app.relay.GetProfile(sourceUID)
+	if !ok {
+		return model.GlobalActionResult{}, errors.New("源 Profile 已离线")
+	}
+	if mode != "appendActivePreset" && mode != "overwriteAll" {
+		return model.GlobalActionResult{}, fmt.Errorf("不支持的复制模式: %s", mode)
+	}
+
+	seen := map[string]bool{sourceUID: true}
+	targets := make([]model.LiveProfile, 0, len(targetUIDs))
+	for _, tid := range targetUIDs {
+		if tid == "" || seen[tid] {
+			continue
+		}
+		seen[tid] = true
+		if tp, exists := s.app.relay.GetProfile(tid); exists {
+			targets = append(targets, tp)
+		}
+	}
+	if len(targets) == 0 {
+		return model.GlobalActionResult{}, errors.New("请选择至少一个有效的在线目标 Profile")
+	}
+
+	srcNorm := model.NormalizeWorkspace(srcProf.Workspace)
+	srcActivePreset := model.ActivePreset(srcNorm)
+
+	var (
+		mu      sync.Mutex
+		wg      sync.WaitGroup
+		okCount int
+		errs    []string
+	)
+
+	for _, target := range targets {
+		wg.Add(1)
+		go func(tp model.LiveProfile) {
+			defer wg.Done()
+
+			var nextWs model.Workspace
+			if mode == "overwriteAll" {
+				nextWs = model.NormalizeWorkspace(srcNorm)
+			} else {
+				nextWs = model.NormalizeWorkspace(tp.Workspace)
+				existingNames := make(map[string]bool, len(nextWs.Presets))
+				for _, p := range nextWs.Presets {
+					if n := strings.TrimSpace(p.Name); n != "" {
+						existingNames[n] = true
+					}
+				}
+				clonedPreset := model.ClonePresetWithNewIDs(srcActivePreset, existingNames)
+				nextWs.Presets = append(nextWs.Presets, clonedPreset)
+				nextWs = model.NormalizeWorkspace(nextWs)
+			}
+
+			if err := s.app.pushProfileStateSync(tp.UID, &nextWs, nil); err != nil {
+				mu.Lock()
+				errs = append(errs, fmt.Sprintf("%s: %v", tp.Alias, err))
+				mu.Unlock()
+				return
+			}
+			s.app.relay.UpdateProfileLocal(tp.UID, func(lp *model.LiveProfile) {
+				lp.Workspace = nextWs
+			})
+			mu.Lock()
+			okCount++
+			mu.Unlock()
+		}(target)
+	}
+	wg.Wait()
+
+	s.app.broadcastState()
+
+	if okCount == 0 {
+		res := model.GlobalActionResult{
+			OK:      false,
+			Message: "复制配置失败：" + joinErrors(errs),
+			Errors:  errs,
+		}
+		s.app.emitToast(res.Message, true)
+		return res, errors.New(res.Message)
+	}
+
+	actionLabel := "追加当前方案"
+	if mode == "overwriteAll" {
+		actionLabel = "覆盖整套配置"
+	}
+	msg := fmt.Sprintf("已将「%s」的%s复制到 %d 个 Profile", srcProf.Alias, actionLabel, okCount)
+	if len(errs) > 0 {
+		msg += fmt.Sprintf("（%d 个失败：%s）", len(errs), joinErrors(errs))
+	}
+	res := model.GlobalActionResult{
+		OK:           true,
+		Message:      msg,
+		ProfileCount: okCount,
+		Errors:       errs,
+	}
+	s.app.emitToast(res.Message, false)
+	return res, nil
 }
 
 func setCarrierSelectedInWorkspace(ws *model.Workspace, carrierKey string, selected bool) bool {
