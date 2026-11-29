@@ -735,3 +735,108 @@ func TestHubServiceSaveDialogExports(t *testing.T) {
 		t.Fatalf("unexpected saved JSON contents: %s", string(rawJSON))
 	}
 }
+
+func TestHubServiceMoveProfileUnitsToZone(t *testing.T) {
+	svc, srv, addr := setupTestHubService(t)
+
+	ruleA := model.ZoneRule{
+		Name:     "区A",
+		Anchor:   model.ZoneAnchor{Type: "monitorArea", DisplayIndex: 0, AreaPreset: "leftHalf"},
+		Strategy: model.ZoneStrategy{Type: "grid", Cols: 1, Rows: 3},
+	}
+	ruleB := model.ZoneRule{
+		Name:     "区B",
+		Anchor:   model.ZoneAnchor{Type: "monitorArea", DisplayIndex: 0, AreaPreset: "rightHalf"},
+		Strategy: model.ZoneStrategy{Type: "stack"},
+	}
+	ruleC := model.ZoneRule{
+		Name:     "区C",
+		Anchor:   model.ZoneAnchor{Type: "monitorArea", DisplayIndex: 0, AreaPreset: "full"},
+		Strategy: model.ZoneStrategy{Type: "tile", Gap: 0, WrapMode: "anchor"},
+	}
+
+	ws1 := model.Workspace{
+		Version:        2,
+		ActivePresetID: "pr1",
+		Presets: []model.Preset{{
+			ID: "pr1",
+			IndependentSlots: []model.Slot{
+				{ID: "a1", Name: "A1", URL: "https://a1.com", Selected: model.BoolPtr(true)},
+				{ID: "a2", Name: "A2", URL: "https://a2.com", Selected: model.BoolPtr(true)},
+				{ID: "b1", Name: "B1", URL: "https://b1.com", Selected: model.BoolPtr(true)},
+				{ID: "off", Name: "Off", URL: "https://off.com", Selected: model.BoolPtr(false)},
+			},
+		}},
+	}
+	ws2 := model.Workspace{
+		Version:        2,
+		ActivePresetID: "pr2",
+		Presets: []model.Preset{{
+			ID: "pr2",
+			IndependentSlots: []model.Slot{
+				{ID: "p2a", Name: "P2A", URL: "https://p2a.com", Selected: model.BoolPtr(true)},
+				{ID: "p2c", Name: "P2C", URL: "https://p2c.com", Selected: model.BoolPtr(true)},
+			},
+		}},
+	}
+
+	connectMockExt(t, srv, addr, "p1", ws1, model.HubMeta{
+		Alias: "号1",
+		Placements: map[string]model.CarrierPlacement{
+			"ind-a1":  {Zone: &ruleA, ZoneOrder: 0},
+			"ind-a2":  {Zone: &ruleA, ZoneOrder: 1},
+			"ind-b1":  {Zone: &ruleB, ZoneOrder: 0},
+			"ind-off": {Zone: &ruleA, ZoneOrder: 9},
+		},
+	}, nil)
+	connectMockExt(t, srv, addr, "p2", ws2, model.HubMeta{
+		Alias: "号2",
+		Placements: map[string]model.CarrierPlacement{
+			"ind-p2a": {Zone: &ruleA, ZoneOrder: 2},
+			"ind-p2c": {Zone: &ruleC, ZoneOrder: 0},
+		},
+	}, nil)
+
+	keyA := model.DeriveZoneKey(ruleA)
+	keyB := model.DeriveZoneKey(ruleB)
+	keyC := model.DeriveZoneKey(ruleC)
+
+	// 1. Move ONLY p1's units in Zone A -> Zone C (p1 in Zone B, p1 unselected, and p2 in Zone A must stay untouched)
+	res1, err := svc.MoveProfileUnitsToZone("p1", keyA, keyC)
+	if err != nil {
+		t.Fatalf("MoveProfileUnitsToZone single-zone failed: %v", err)
+	}
+	countInZone := func(view model.HubStateView, zk, uid string) int {
+		for _, zp := range view.ZoneProjections {
+			if zp.Zone.ID == zk {
+				n := 0
+				for _, u := range zp.Units {
+					if u.ProfileUID == uid {
+						n++
+					}
+				}
+				return n
+			}
+		}
+		return 0
+	}
+	if countInZone(res1.State, keyA, "p1") != 0 || countInZone(res1.State, keyA, "p2") != 1 ||
+		countInZone(res1.State, keyB, "p1") != 1 || countInZone(res1.State, keyC, "p1") != 2 ||
+		len(res1.State.UnassignedUnits) != 1 {
+		t.Fatalf("unexpected distribution after single-zone move: A(p1=%d,p2=%d) B(p1=%d) C(p1=%d) un=%d",
+			countInZone(res1.State, keyA, "p1"), countInZone(res1.State, keyA, "p2"),
+			countInZone(res1.State, keyB, "p1"), countInZone(res1.State, keyC, "p1"), len(res1.State.UnassignedUnits))
+	}
+
+	// 2. Move ALL active units of p1 (sourceZoneKey="") into Zone A (from B and C, keeping unselected off)
+	res2, err := svc.MoveProfileUnitsToZone("p1", "", keyA)
+	if err != nil {
+		t.Fatalf("MoveProfileUnitsToZone whole-profile failed: %v", err)
+	}
+	if countInZone(res2.State, keyA, "p1") != 3 || countInZone(res2.State, keyB, "p1") != 0 ||
+		countInZone(res2.State, keyC, "p1") != 0 || len(res2.State.UnassignedUnits) != 1 {
+		t.Fatalf("unexpected distribution after whole-profile move: A(p1=%d) B(p1=%d) C(p1=%d) un=%d",
+			countInZone(res2.State, keyA, "p1"), countInZone(res2.State, keyB, "p1"),
+			countInZone(res2.State, keyC, "p1"), len(res2.State.UnassignedUnits))
+	}
+}

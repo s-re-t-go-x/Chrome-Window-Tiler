@@ -349,6 +349,16 @@ html, body {
   border: 1px solid var(--border);
   border-radius: var(--radius);
   overflow: hidden;
+  transition: border-color 0.12s ease, box-shadow 0.12s ease, opacity 0.12s ease;
+}
+
+.zone-card.dragging {
+  opacity: 0.45;
+}
+
+.zone-card.zone-drop-merge {
+  border-color: var(--primary);
+  box-shadow: 0 0 0 2px var(--primary-border);
 }
 
 .zone-card.is-unassigned {
@@ -366,12 +376,81 @@ html, body {
   background: var(--surface-subtle);
 }
 
+.zone-card.is-collapsed .zone-header {
+  border-bottom: none;
+}
+
 .zone-title-wrap {
   display: flex;
   align-items: center;
-  gap: 8px;
+  gap: 7px;
   min-width: 0;
   flex-wrap: wrap;
+}
+
+.zone-collapse-btn {
+  width: 22px;
+  height: 22px;
+  padding: 0;
+  border: 1px solid var(--border);
+  border-radius: 5px;
+  background: var(--surface);
+  color: var(--text-muted);
+  font-size: 11px;
+  line-height: 1;
+  cursor: pointer;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex-shrink: 0;
+}
+
+.zone-collapse-btn:hover {
+  border-color: var(--primary-border);
+  color: var(--primary);
+}
+
+.zone-profile-chips {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 5px;
+  padding: 6px 12px;
+  border-bottom: 1px solid var(--border);
+  background: var(--surface);
+}
+
+.zone-card.is-collapsed .zone-profile-chips {
+  border-top: 1px solid var(--border);
+  border-bottom: none;
+}
+
+.zone-profile-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 2px 8px;
+  border-radius: 999px;
+  border: 1px solid var(--border);
+  background: var(--surface-subtle);
+  font-size: 11px;
+  font-weight: 600;
+  color: var(--text);
+  user-select: none;
+}
+
+.zone-profile-chip.is-draggable {
+  cursor: grab;
+}
+
+.zone-profile-chip.is-draggable:hover {
+  border-color: var(--primary-border);
+  background: var(--primary-soft);
+  color: var(--primary);
+}
+
+.zone-profile-chip.dragging {
+  opacity: 0.45;
 }
 
 .zone-name {
@@ -390,7 +469,7 @@ html, body {
 }
 
 .zone-actions { display: flex; align-items: center; gap: 5px; }
-.zone-merge-select { max-width: 120px; }
+.zone-merge-select { max-width: 190px; }
 .freeform-summary {
   font-size: 12px;
   color: var(--text-muted);

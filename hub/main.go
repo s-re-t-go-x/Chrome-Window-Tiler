@@ -1738,6 +1738,87 @@ func (s HubService) MergeZoneInto(sourceZoneKey, targetZoneKey string) (model.Zo
 	return res, nil
 }
 
+func (s HubService) MoveProfileUnitsToZone(profileUID, sourceZoneKey, targetZoneKey string) (model.ZoneMutationResult, error) {
+	prof, ok := s.app.relay.GetProfile(profileUID)
+	if !ok {
+		return model.ZoneMutationResult{}, errors.New("Profile 已离线")
+	}
+	if prof.Paused {
+		return model.ZoneMutationResult{}, errors.New("该 Profile 当前已断开总控")
+	}
+	if sourceZoneKey != "" && sourceZoneKey == targetZoneKey {
+		return model.ZoneMutationResult{State: s.app.buildStateView(), ActiveZoneKey: targetZoneKey}, nil
+	}
+
+	settings, _, _, plan := s.app.currentPlan("")
+	targetZP, found := findProjectionInPlan(plan, targetZoneKey)
+	if !found {
+		view := s.app.buildStateView()
+		_ = stateEvent.Broadcast(view)
+		return model.ZoneMutationResult{State: view}, errors.New("目标排版区已变化，请刷新后重试")
+	}
+
+	unitsToMove := make([]model.WindowUnit, 0)
+	if sourceZoneKey != "" {
+		srcZP, srcFound := findProjectionInPlan(plan, sourceZoneKey)
+		if !srcFound {
+			view := s.app.buildStateView()
+			_ = stateEvent.Broadcast(view)
+			return model.ZoneMutationResult{State: view}, errors.New("源排版区已变化，请刷新后重试")
+		}
+		for _, u := range srcZP.Units {
+			if u.ProfileUID == profileUID {
+				unitsToMove = append(unitsToMove, u)
+			}
+		}
+	} else {
+		for _, zp := range plan.ZoneProjections {
+			if strings.HasPrefix(zp.Zone.ID, "draft-") || zp.Zone.ID == targetZoneKey {
+				continue
+			}
+			for _, u := range zp.Units {
+				if u.ProfileUID == profileUID {
+					unitsToMove = append(unitsToMove, u)
+				}
+			}
+		}
+	}
+
+	if len(unitsToMove) == 0 {
+		return model.ZoneMutationResult{State: s.app.buildStateView(), ActiveZoneKey: targetZoneKey}, nil
+	}
+
+	targetRule := model.NormalizeZoneRule(targetZP.Zone.Rule())
+	nextOrder := maxZoneOrderInProjection(targetZP) + 1
+	placements := make(map[string]model.CarrierPlacement, len(unitsToMove))
+	trackedIDs := make([]string, 0, len(targetZP.Units)+len(unitsToMove))
+	for _, u := range targetZP.Units {
+		trackedIDs = append(trackedIDs, u.ID)
+	}
+	for i, u := range unitsToMove {
+		trackedIDs = append(trackedIDs, u.ID)
+		rCopy := targetRule
+		ff := resolveFreeformRectForTarget(u, targetZP, plan, settings.Global.WinBorderComp)
+		placements[u.CarrierKey] = model.CarrierPlacement{
+			Zone:         &rCopy,
+			ZoneOrder:    nextOrder + i,
+			FreeformRect: ff,
+		}
+	}
+
+	if err := s.app.pushProfilePatchSync(profileUID, prof.Workspace.ActivePresetID, nil, placements); err != nil {
+		return model.ZoneMutationResult{}, fmt.Errorf("移入目标区失败（扩展未确认）: %w", err)
+	}
+	if strings.HasPrefix(targetZoneKey, "draft-") {
+		s.app.removeDraftZone(targetZoneKey)
+	}
+
+	view := s.app.buildStateView()
+	_ = stateEvent.Broadcast(view)
+	activeKey := resolveActiveZoneKey(view.ZoneProjections, trackedIDs, targetRule)
+	return model.ZoneMutationResult{State: view, ActiveZoneKey: activeKey}, nil
+}
+
 func (s HubService) AssignUnitZone(profileUID, carrierKey, targetZoneKey string) (model.HubStateView, error) {
 	prof, ok := s.app.relay.GetProfile(profileUID)
 	if !ok {

@@ -2,6 +2,7 @@ const state = {
   view: null,
   selectedDisplayIndex: 0,
   expandedZoneId: null,
+  collapsedZoneIds: new Set(),
   highlightProfileUid: null,
   zoneViewMode: localStorage.getItem('hub_zone_view_mode') === 'list' ? 'list' : 'grid',
   drawerProfileUid: null,
@@ -11,6 +12,8 @@ const state = {
   importedBundleEntries: [],
   dragUnit: null, // { unitId, sourceZoneId }
   dragProfileUid: null,
+  dragZoneId: null,
+  dragZoneProfile: null, // { profileUid, profileAlias, sourceZoneId, count }
   busy: false
 };
 
@@ -19,6 +22,7 @@ const els = {
   btnExportAllZip: document.getElementById('btnExportAllZip'),
   btnCaptureDesktop: document.getElementById('btnCaptureDesktop'),
   btnAddZone: document.getElementById('btnAddZone'),
+  btnToggleCollapseAll: document.getElementById('btnToggleCollapseAll'),
   btnViewGrid: document.getElementById('btnViewGrid'),
   btnViewList: document.getElementById('btnViewList'),
   toastBanner: document.getElementById('toastBanner'),
@@ -129,6 +133,16 @@ function createGripIcon() {
   return svg;
 }
 
+function clearAllDragStates() {
+  state.dragUnit = null;
+  state.dragProfileUid = null;
+  state.dragZoneId = null;
+  state.dragZoneProfile = null;
+  document.querySelectorAll('.dragging, .drop-before, .drop-after, .drag-over, .zone-drop-merge').forEach((el) => {
+    el.classList.remove('dragging', 'drop-before', 'drop-after', 'drag-over', 'zone-drop-merge');
+  });
+}
+
 function attachHandleDrag(card, handle, onDragStart) {
   card.draggable = false;
   handle.addEventListener('mousedown', () => { card.draggable = true; });
@@ -143,12 +157,7 @@ function attachHandleDrag(card, handle, onDragStart) {
   });
   card.addEventListener('dragend', () => {
     card.draggable = false;
-    card.classList.remove('dragging');
-    state.dragUnit = null;
-    state.dragProfileUid = null;
-    document.querySelectorAll('.drop-before, .drop-after, .drag-over').forEach((el) => {
-      el.classList.remove('drop-before', 'drop-after', 'drag-over');
-    });
+    clearAllDragStates();
   });
 }
 
@@ -380,18 +389,23 @@ function renderProfiles() {
     const titleRow = document.createElement('div');
     titleRow.className = 'profile-title-row';
 
-    if (all.length >= 2) {
+    if (!isDisconnected || all.length >= 2) {
       const handle = document.createElement('span');
       handle.className = 'drag-handle';
-      handle.title = '拖拽调整 Profile 顺序（同步调整同区多号排版顺序）';
+      handle.title = isDisconnected
+        ? '拖拽调整 Profile 顺序'
+        : '拖拽调整账号顺序，或拖入中栏排版区整号并入';
       handle.appendChild(createGripIcon());
       attachHandleDrag(card, handle, (e) => {
+        clearAllDragStates();
         state.dragProfileUid = p.uid;
         e.dataTransfer.effectAllowed = 'move';
         e.dataTransfer.setData('text/plain', p.uid);
       });
       titleRow.appendChild(handle);
+    }
 
+    if (all.length >= 2) {
       card.addEventListener('dragover', (e) => {
         if (!state.dragProfileUid || state.dragProfileUid === p.uid) return;
         e.preventDefault();
@@ -1121,23 +1135,95 @@ function createZoneUnitItem(unit, idx, currentZoneId, currentZoneUnits) {
   return createZoneUnitGridCard(unit, idx, currentZoneId, currentZoneUnits);
 }
 
+function summarizeZoneProfiles(units) {
+  const map = new Map();
+  for (const u of units || []) {
+    let item = map.get(u.profileUid);
+    if (!item) {
+      item = {
+        uid: u.profileUid,
+        alias: u.profileAlias || u.profileUid,
+        color: u.profileColor || '#2457d6',
+        count: 0
+      };
+      map.set(u.profileUid, item);
+    }
+    item.count++;
+  }
+  return Array.from(map.values());
+}
+
+function formatZoneMergeOptionLabel(zp) {
+  const baseName = zp.zone.displayName || zp.zone.name || zp.zone.id;
+  const summary = summarizeZoneProfiles(zp.units);
+  if (summary.length === 0) {
+    return `${baseName} · (空)`;
+  }
+  const parts = summary.map((s) => `${s.alias}×${s.count}`);
+  return `${baseName} · [${parts.join('、')}]`;
+}
+
+function syncCollapseAllButton(projections) {
+  if (!els.btnToggleCollapseAll) return;
+  const list = projections || [];
+  els.btnToggleCollapseAll.disabled = list.length === 0;
+  const allCollapsed = list.length > 0 && list.every((zp) => state.collapsedZoneIds.has(zp.zone.id));
+  els.btnToggleCollapseAll.textContent = allCollapsed ? '全部展开' : '全部折叠';
+}
+
 function renderZones() {
   const projections = state.view?.zoneProjections || [];
   const unassigned = state.view?.unassignedUnits || [];
   const displays = state.view?.displays || [];
 
+  // Prune stale collapsed IDs
+  const liveZoneIds = new Set(projections.map((zp) => zp.zone.id));
+  for (const cid of Array.from(state.collapsedZoneIds)) {
+    if (!liveZoneIds.has(cid)) state.collapsedZoneIds.delete(cid);
+  }
+  syncCollapseAllButton(projections);
+
   els.zonesList.innerHTML = '';
 
   for (const zp of projections) {
     const z = zp.zone;
+    const isCollapsed = state.collapsedZoneIds.has(z.id);
+    const profSummary = summarizeZoneProfiles(zp.units);
     const card = document.createElement('div');
-    card.className = 'zone-card';
+    card.className = `zone-card${isCollapsed ? ' is-collapsed' : ''}`;
 
     const header = document.createElement('div');
     header.className = 'zone-header';
 
     const titleWrap = document.createElement('div');
     titleWrap.className = 'zone-title-wrap';
+
+    const collapseBtn = document.createElement('button');
+    collapseBtn.type = 'button';
+    collapseBtn.className = 'zone-collapse-btn';
+    collapseBtn.textContent = isCollapsed ? '▸' : '▾';
+    collapseBtn.title = isCollapsed ? '展开该区窗口列表' : '折叠该区窗口列表（便于一览全区并拖拽合并）';
+    collapseBtn.addEventListener('click', (e) => {
+      e.stopPropagation();
+      if (state.collapsedZoneIds.has(z.id)) state.collapsedZoneIds.delete(z.id);
+      else state.collapsedZoneIds.add(z.id);
+      renderZones();
+    });
+    titleWrap.appendChild(collapseBtn);
+
+    if (projections.length >= 2) {
+      const zHandle = document.createElement('span');
+      zHandle.className = 'drag-handle';
+      zHandle.title = '拖拽此排版区到另一个区以整区合并';
+      zHandle.appendChild(createGripIcon());
+      attachHandleDrag(card, zHandle, (e) => {
+        clearAllDragStates();
+        state.dragZoneId = z.id;
+        e.dataTransfer.effectAllowed = 'move';
+        e.dataTransfer.setData('text/plain', z.id);
+      });
+      titleWrap.appendChild(zHandle);
+    }
 
     const zName = document.createElement('span');
     zName.className = 'zone-name';
@@ -1187,7 +1273,7 @@ function renderZones() {
         if (otherZp.zone.id === z.id) continue;
         const opt = document.createElement('option');
         opt.value = otherZp.zone.id;
-        opt.textContent = otherZp.zone.displayName || otherZp.zone.name || otherZp.zone.id;
+        opt.textContent = formatZoneMergeOptionLabel(otherZp);
         mergeSel.appendChild(opt);
       }
       mergeSel.addEventListener('change', async () => {
@@ -1221,7 +1307,165 @@ function renderZones() {
     header.append(titleWrap, actions);
     card.appendChild(header);
 
-    if (zp.overflowCount > 0) {
+    // Per-zone profile chips (always visible; draggable when >= 2 zones for single-zone single-profile move)
+    if (profSummary.length > 0) {
+      const chipsRow = document.createElement('div');
+      chipsRow.className = 'zone-profile-chips';
+      for (const ps of profSummary) {
+        const chip = document.createElement('span');
+        chip.className = `zone-profile-chip${projections.length >= 2 ? ' is-draggable' : ''}`;
+        const dot = document.createElement('span');
+        dot.className = 'color-dot';
+        dot.style.background = ps.color;
+        chip.append(dot, document.createTextNode(`${ps.alias}×${ps.count}`));
+        if (projections.length >= 2) {
+          chip.draggable = true;
+          chip.title = `拖拽仅将「${ps.alias}」在此区的 ${ps.count} 个窗口移到其他排版区`;
+          chip.addEventListener('dragstart', (e) => {
+            e.stopPropagation();
+            clearAllDragStates();
+            state.dragZoneProfile = {
+              profileUid: ps.uid,
+              profileAlias: ps.alias,
+              sourceZoneId: z.id,
+              count: ps.count
+            };
+            e.dataTransfer.effectAllowed = 'move';
+            e.dataTransfer.setData('text/plain', `${ps.uid}@${z.id}`);
+            chip.classList.add('dragging');
+          });
+          chip.addEventListener('dragend', () => {
+            clearAllDragStates();
+          });
+        } else {
+          chip.title = `${ps.alias} 在此区共有 ${ps.count} 个窗口`;
+        }
+        chipsRow.appendChild(chip);
+      }
+      card.appendChild(chipsRow);
+    }
+
+    // Zone-level drop target: whole-zone merge / zone-profile-chip move / left-column whole-profile move / collapsed unit drop
+    const canAcceptZoneDrop = () => {
+      if (state.dragZoneId && state.dragZoneId !== z.id) return true;
+      if (state.dragZoneProfile && state.dragZoneProfile.sourceZoneId !== z.id) return true;
+      if (state.dragProfileUid) return true;
+      if (state.dragUnit && isCollapsed && state.dragUnit.sourceZoneId !== z.id) return true;
+      return false;
+    };
+
+    card.addEventListener('dragover', (e) => {
+      if (!canAcceptZoneDrop()) return;
+      e.preventDefault();
+      card.classList.add('zone-drop-merge');
+    });
+    card.addEventListener('dragleave', (e) => {
+      if (!card.contains(e.relatedTarget)) {
+        card.classList.remove('zone-drop-merge');
+      }
+    });
+    card.addEventListener('drop', async (e) => {
+      if (!canAcceptZoneDrop()) return;
+      e.preventDefault();
+      e.stopPropagation();
+      card.classList.remove('zone-drop-merge');
+
+      if (state.dragZoneId && state.dragZoneId !== z.id) {
+        const srcId = state.dragZoneId;
+        clearAllDragStates();
+        try {
+          const res = await callHub('MergeZoneInto', srcId, z.id);
+          if (res?.activeZoneKey && (state.expandedZoneId === srcId || state.expandedZoneId === z.id)) {
+            state.expandedZoneId = res.activeZoneKey;
+          }
+          applyIncomingView(res.state);
+          showToast('已合并排版区');
+        } catch (err) {
+          showToast(err?.message || String(err), true);
+          renderZones();
+        }
+        return;
+      }
+
+      if (state.dragZoneProfile && state.dragZoneProfile.sourceZoneId !== z.id) {
+        const dzp = state.dragZoneProfile;
+        clearAllDragStates();
+        try {
+          const res = await callHub('MoveProfileUnitsToZone', dzp.profileUid, dzp.sourceZoneId, z.id);
+          if (res?.activeZoneKey && state.expandedZoneId === z.id) {
+            state.expandedZoneId = res.activeZoneKey;
+          }
+          applyIncomingView(res.state);
+          showToast(`已将「${dzp.profileAlias}」在此区的 ${dzp.count} 个窗口移入目标区`);
+        } catch (err) {
+          showToast(err?.message || String(err), true);
+          renderZones();
+        }
+        return;
+      }
+
+      if (state.dragProfileUid) {
+        const uid = state.dragProfileUid;
+        clearAllDragStates();
+        const profObj = (state.view?.profiles || []).find((item) => item.uid === uid);
+        const alias = profObj?.alias || uid;
+        const activeBreakdown = [];
+        for (const pzp of projections) {
+          if (pzp.zone.id.startsWith('draft-')) continue;
+          const cntInZone = (pzp.units || []).filter((u) => u.profileUid === uid).length;
+          if (cntInZone > 0) {
+            activeBreakdown.push({
+              zoneId: pzp.zone.id,
+              name: pzp.zone.displayName || pzp.zone.name || pzp.zone.id,
+              count: cntInZone
+            });
+          }
+        }
+        if (activeBreakdown.length === 0) {
+          showToast(`「${alias}」当前没有参与排版的窗口，可从「不参与排版」拖入`, true);
+          return;
+        }
+        if (activeBreakdown.length === 1 && activeBreakdown[0].zoneId === z.id) {
+          showToast(`「${alias}」的参与排版窗口已全部在此区`);
+          return;
+        }
+        if (activeBreakdown.length >= 2) {
+          const detail = activeBreakdown.map((item) => `· ${item.name}（${item.count} 窗）`).join('\n');
+          const ok = window.confirm(
+            `「${alias}」当前分布在 ${activeBreakdown.length} 个排版区：\n${detail}\n\n确定要将以上全部窗口整号并入「${z.displayName || z.name}」吗？\n（如只需搬其中某个区，请改拖该区标题下的「${alias}×N」胶囊）`
+          );
+          if (!ok) return;
+        }
+        try {
+          const res = await callHub('MoveProfileUnitsToZone', uid, '', z.id);
+          if (res?.activeZoneKey && state.expandedZoneId === z.id) {
+            state.expandedZoneId = res.activeZoneKey;
+          }
+          applyIncomingView(res.state);
+          showToast(`已将「${alias}」整号并入「${z.displayName || z.name}」`);
+        } catch (err) {
+          showToast(err?.message || String(err), true);
+          renderZones();
+        }
+        return;
+      }
+
+      if (state.dragUnit && isCollapsed && state.dragUnit.sourceZoneId !== z.id) {
+        const draggedId = state.dragUnit.unitId;
+        clearAllDragStates();
+        const ids = (zp.units || []).map((u) => u.id).filter((id) => id !== draggedId);
+        ids.push(draggedId);
+        try {
+          const view = await callHub('ReorderZoneUnits', z.id, ids);
+          applyIncomingView(view);
+        } catch (err) {
+          showToast(err?.message || String(err), true);
+          renderZones();
+        }
+      }
+    });
+
+    if (!isCollapsed && zp.overflowCount > 0) {
       const n = zp.units?.length || 1;
       const wa = zp.workArea || { width: 1920, height: 1040 };
       const fitCols = Math.max(1, Math.min(12, Math.ceil(Math.sqrt(n * (wa.width / Math.max(1, wa.height))))));
@@ -1259,44 +1503,47 @@ function renderZones() {
       card.appendChild(buildZoneSettingsPanel(z, displays, zp.units?.length || 0));
     }
 
-    const list = document.createElement('div');
-    list.className = `zone-unit-list ${state.zoneViewMode === 'grid' ? 'is-grid' : 'is-list'}`;
-    list.addEventListener('dragover', (e) => {
-      if (state.dragUnit) {
-        e.preventDefault();
-        list.classList.add('drag-over');
-      }
-    });
-    list.addEventListener('dragleave', (e) => {
-      if (!list.contains(e.relatedTarget)) list.classList.remove('drag-over');
-    });
-    list.addEventListener('drop', async (e) => {
-      list.classList.remove('drag-over');
-      if (!state.dragUnit) return;
-      e.preventDefault();
-      const ids = (zp.units || []).map((u) => u.id).filter((id) => id !== state.dragUnit.unitId);
-      ids.push(state.dragUnit.unitId);
-      try {
-        const view = await callHub('ReorderZoneUnits', z.id, ids);
-        applyIncomingView(view);
-      } catch (err) {
-        showToast(err?.message || String(err), true);
-        renderZones();
-      }
-    });
-
-    if (!zp.units || zp.units.length === 0) {
-      const empty = document.createElement('div');
-      empty.className = 'empty-hint';
-      empty.textContent = '拖入窗口到这里，或在各号「编辑链接」中添加并勾选参与排版';
-      list.appendChild(empty);
-    } else {
-      zp.units.forEach((u, idx) => {
-        list.appendChild(createZoneUnitItem(u, idx, z.id, zp.units));
+    if (!isCollapsed) {
+      const list = document.createElement('div');
+      list.className = `zone-unit-list ${state.zoneViewMode === 'grid' ? 'is-grid' : 'is-list'}`;
+      list.addEventListener('dragover', (e) => {
+        if (state.dragUnit) {
+          e.preventDefault();
+          list.classList.add('drag-over');
+        }
       });
-    }
+      list.addEventListener('dragleave', (e) => {
+        if (!list.contains(e.relatedTarget)) list.classList.remove('drag-over');
+      });
+      list.addEventListener('drop', async (e) => {
+        list.classList.remove('drag-over');
+        if (!state.dragUnit) return;
+        e.preventDefault();
+        e.stopPropagation();
+        const ids = (zp.units || []).map((u) => u.id).filter((id) => id !== state.dragUnit.unitId);
+        ids.push(state.dragUnit.unitId);
+        try {
+          const view = await callHub('ReorderZoneUnits', z.id, ids);
+          applyIncomingView(view);
+        } catch (err) {
+          showToast(err?.message || String(err), true);
+          renderZones();
+        }
+      });
 
-    card.appendChild(list);
+      if (!zp.units || zp.units.length === 0) {
+        const empty = document.createElement('div');
+        empty.className = 'empty-hint';
+        empty.textContent = '拖入窗口或左侧账号到这里，或在各号「编辑配置」中添加并勾选参与排版';
+        list.appendChild(empty);
+      } else {
+        zp.units.forEach((u, idx) => {
+          list.appendChild(createZoneUnitItem(u, idx, z.id, zp.units));
+        });
+      }
+
+      card.appendChild(list);
+    }
     els.zonesList.appendChild(card);
   }
 
@@ -1864,6 +2111,20 @@ function bindEvents() {
   };
   els.btnViewGrid?.addEventListener('click', () => setZoneViewMode('grid'));
   els.btnViewList?.addEventListener('click', () => setZoneViewMode('list'));
+
+  els.btnToggleCollapseAll?.addEventListener('click', () => {
+    const projections = state.view?.zoneProjections || [];
+    if (projections.length === 0) return;
+    const allCollapsed = projections.every((zp) => state.collapsedZoneIds.has(zp.zone.id));
+    if (allCollapsed) {
+      state.collapsedZoneIds.clear();
+    } else {
+      for (const zp of projections) {
+        state.collapsedZoneIds.add(zp.zone.id);
+      }
+    }
+    renderZones();
+  });
 
   els.btnExportAllZip.addEventListener('click', () => {
     runBusyAction(els.btnExportAllZip, async () => {
