@@ -9,7 +9,7 @@ import (
 	"chrome-window-tiler-hub/internal/model"
 )
 
-func TestStorePersistsZonesAndGlobalOnly(t *testing.T) {
+func TestStorePersistsGlobalOnlyV3AndIgnoresLegacyZones(t *testing.T) {
 	cfgPath := filepath.Join(t.TempDir(), "hub-settings.json")
 	s, err := Load(cfgPath)
 	if err != nil {
@@ -17,35 +17,24 @@ func TestStorePersistsZonesAndGlobalOnly(t *testing.T) {
 	}
 
 	snap := s.Snapshot()
-	if len(snap.Zones) != 1 || snap.Zones[0].ID != "zone-1" {
-		t.Fatalf("unexpected default zones: %+v", snap.Zones)
-	}
-
-	z2 := model.DefaultZone("zone-2", "副屏叠放区")
-	z2.Anchor.DisplayIndex = 1
-	z2.Anchor.AreaPreset = "rightHalf"
-	z2.Strategy.Type = "cascade"
-	if _, err := s.SaveZone(z2); err != nil {
-		t.Fatalf("SaveZone failed: %v", err)
+	if snap.Version != 3 || !snap.Global.WinBorderComp || snap.Global.MinimizeUnselected {
+		t.Fatalf("unexpected default v3 settings: %+v", snap)
 	}
 
 	if err := s.UpdateGlobal(model.GlobalDesktopSettings{
-		WinBorderComp:      true,
+		WinBorderComp:      false,
 		MinimizeUnselected: true,
 	}); err != nil {
 		t.Fatalf("UpdateGlobal failed: %v", err)
-	}
-
-	if err := s.ReorderZones([]string{"zone-2", "zone-1"}); err != nil {
-		t.Fatalf("ReorderZones failed: %v", err)
 	}
 
 	raw, err := os.ReadFile(cfgPath)
 	if err != nil {
 		t.Fatalf("ReadFile failed: %v", err)
 	}
-	if strings.Contains(string(raw), "profiles") {
-		t.Fatalf("hub-settings.json must never store profile caches: %s", string(raw))
+	text := string(raw)
+	if strings.Contains(text, "zones") || strings.Contains(text, "profiles") {
+		t.Fatalf("v3 hub-settings.json must only persist version and global, got: %s", text)
 	}
 
 	reloaded, err := Load(cfgPath)
@@ -53,14 +42,36 @@ func TestStorePersistsZonesAndGlobalOnly(t *testing.T) {
 		t.Fatalf("Reload failed: %v", err)
 	}
 	rs := reloaded.Snapshot()
-	if len(rs.Zones) != 2 || rs.Zones[0].ID != "zone-2" || !rs.Global.MinimizeUnselected {
-		t.Fatalf("unexpected reloaded settings: %+v", rs)
+	if rs.Version != 3 || rs.Global.WinBorderComp || !rs.Global.MinimizeUnselected {
+		t.Fatalf("unexpected reloaded v3 settings: %+v", rs)
 	}
 
-	if err := reloaded.DeleteZone("zone-2"); err != nil {
-		t.Fatalf("DeleteZone failed: %v", err)
+	// Verify loading legacy v2 JSON with zones array ignores zones and upgrades to v3 cleanly
+	legacyPath := filepath.Join(t.TempDir(), "legacy-settings.json")
+	legacyJSON := `{
+  "version": 2,
+  "global": { "winBorderComp": true, "minimizeUnselected": true },
+  "zones": [{ "id": "zone-1", "name": "Old" }]
+}`
+	if err := os.WriteFile(legacyPath, []byte(legacyJSON), 0o644); err != nil {
+		t.Fatalf("WriteFile failed: %v", err)
 	}
-	if err := reloaded.DeleteZone("zone-1"); err == nil {
-		t.Fatalf("expected error deleting last remaining zone")
+	legacyStore, err := Load(legacyPath)
+	if err != nil {
+		t.Fatalf("Load legacy failed: %v", err)
+	}
+	ls := legacyStore.Snapshot()
+	if ls.Version != 3 || !ls.Global.WinBorderComp || !ls.Global.MinimizeUnselected {
+		t.Fatalf("expected v3 settings from legacy file, got: %+v", ls)
+	}
+	if err := legacyStore.UpdateGlobal(ls.Global); err != nil {
+		t.Fatalf("UpdateGlobal on legacy store failed: %v", err)
+	}
+	rewritten, err := os.ReadFile(legacyPath)
+	if err != nil {
+		t.Fatalf("ReadFile legacy failed: %v", err)
+	}
+	if strings.Contains(string(rewritten), "zones") {
+		t.Fatalf("rewritten v3 file must drop legacy zones field: %s", string(rewritten))
 	}
 }

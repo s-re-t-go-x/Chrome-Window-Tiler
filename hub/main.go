@@ -43,6 +43,10 @@ type HubApp struct {
 	relay *relay.Server
 	ready atomic.Bool
 
+	draftMu    sync.Mutex
+	draftZones []model.LayoutZone
+	draftSeq   int
+
 	winMu   sync.Mutex
 	mainWin *mygo.Window
 	iconPNG []byte
@@ -87,11 +91,8 @@ func main() {
 			if !boundsChanged {
 				return
 			}
-			for _, z := range hubApp.store.Snapshot().Zones {
-				if z.Anchor.Type == "followActive" {
-					hubApp.broadcastState()
-					return
-				}
+			if hubApp.hasFollowActiveZone() {
+				hubApp.broadcastState()
 			}
 		},
 		OnShowWindow: func() {
@@ -239,6 +240,83 @@ func (a *HubApp) displaysSnapshot() ([]model.DisplayInfo, string) {
 	return out, "system"
 }
 
+func (a *HubApp) draftZonesSnapshot() []model.LayoutZone {
+	a.draftMu.Lock()
+	defer a.draftMu.Unlock()
+	out := make([]model.LayoutZone, len(a.draftZones))
+	copy(out, a.draftZones)
+	return out
+}
+
+func (a *HubApp) addDraftZone() model.LayoutZone {
+	a.draftMu.Lock()
+	defer a.draftMu.Unlock()
+	a.draftSeq++
+	rule := model.DefaultDraftZoneRule()
+	dz := model.LayoutZone{
+		ID:          fmt.Sprintf("draft-%d", a.draftSeq),
+		Name:        rule.Name,
+		DisplayName: model.DefaultDisplayNameForRule(rule),
+		Anchor:      rule.Anchor,
+		Strategy:    rule.Strategy,
+	}
+	a.draftZones = append(a.draftZones, dz)
+	return dz
+}
+
+func (a *HubApp) updateDraftZone(id string, rule model.ZoneRule) (model.LayoutZone, bool) {
+	a.draftMu.Lock()
+	defer a.draftMu.Unlock()
+	nr := model.NormalizeZoneRule(rule)
+	for i := range a.draftZones {
+		if a.draftZones[i].ID == id {
+			a.draftZones[i].Name = nr.Name
+			a.draftZones[i].DisplayName = model.DefaultDisplayNameForRule(nr)
+			a.draftZones[i].Anchor = nr.Anchor
+			a.draftZones[i].Strategy = nr.Strategy
+			return a.draftZones[i], true
+		}
+	}
+	return model.LayoutZone{}, false
+}
+
+func (a *HubApp) removeDraftZone(id string) bool {
+	a.draftMu.Lock()
+	defer a.draftMu.Unlock()
+	for i := range a.draftZones {
+		if a.draftZones[i].ID == id {
+			a.draftZones = append(a.draftZones[:i], a.draftZones[i+1:]...)
+			return true
+		}
+	}
+	return false
+}
+
+func (a *HubApp) hasFollowActiveZone() bool {
+	displays, _ := a.displaysSnapshot()
+	projs, _ := coordinator.ProjectWindowUnits(a.relay.ProfilesSnapshot(), a.draftZonesSnapshot(), displays)
+	for _, zp := range projs {
+		if zp.Zone.Anchor.Type == "followActive" {
+			return true
+		}
+	}
+	return false
+}
+
+func (a *HubApp) currentPlan(onlyZoneID string) (model.HubSettings, []model.LiveProfile, []model.DisplayInfo, coordinator.PlanResult) {
+	settings := a.store.Snapshot()
+	profiles := a.relay.ProfilesSnapshot()
+	sort.SliceStable(profiles, func(i, j int) bool {
+		if profiles[i].ConnectedAt != profiles[j].ConnectedAt {
+			return profiles[i].ConnectedAt < profiles[j].ConnectedAt
+		}
+		return profiles[i].UID < profiles[j].UID
+	})
+	displays, _ := a.displaysSnapshot()
+	plan := coordinator.PlanZones(settings, profiles, a.draftZonesSnapshot(), displays, onlyZoneID)
+	return settings, profiles, displays, plan
+}
+
 func (a *HubApp) buildStateView() model.HubStateView {
 	settings := a.store.Snapshot()
 	profiles := a.relay.ProfilesSnapshot()
@@ -250,7 +328,7 @@ func (a *HubApp) buildStateView() model.HubStateView {
 	})
 
 	displays, displaySource := a.displaysSnapshot()
-	plan := coordinator.PlanZones(settings, profiles, displays, "")
+	plan := coordinator.PlanZones(settings, profiles, a.draftZonesSnapshot(), displays, "")
 
 	return model.HubStateView{
 		Settings:              settings,
@@ -277,6 +355,19 @@ func (a *HubApp) emitToast(text string, isError bool) {
 	_ = toastEvent.Broadcast(model.ToastPayload{Text: text, IsError: isError})
 }
 
+func clonePlacement(pl model.CarrierPlacement) model.CarrierPlacement {
+	out := model.CarrierPlacement{ZoneOrder: pl.ZoneOrder}
+	if pl.Zone != nil {
+		z := *pl.Zone
+		out.Zone = &z
+	}
+	if pl.FreeformRect != nil {
+		r := *pl.FreeformRect
+		out.FreeformRect = &r
+	}
+	return out
+}
+
 func (a *HubApp) pushProfileStateSync(uid string, ws *model.Workspace, meta *model.HubMeta) error {
 	payload := map[string]any{}
 	if ws != nil {
@@ -300,11 +391,59 @@ func (a *HubApp) pushProfileStateSync(uid string, ws *model.Workspace, meta *mod
 	return nil
 }
 
+func (a *HubApp) pushProfilePatchSync(
+	uid string,
+	expectedActivePresetID string,
+	selectionPatch map[string]bool,
+	placementsPatch map[string]model.CarrierPlacement,
+) error {
+	payload := map[string]any{}
+	if expectedActivePresetID != "" {
+		payload["expectedActivePresetId"] = expectedActivePresetID
+	}
+	if len(selectionPatch) > 0 {
+		payload["selectionPatch"] = selectionPatch
+	}
+	if len(placementsPatch) > 0 {
+		payload["placementsPatch"] = placementsPatch
+	}
+	if len(payload) == 0 {
+		return nil
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel()
+	res, err := a.relay.SendCommand(ctx, uid, "SAVE_PROFILE_STATE", payload)
+	if err != nil {
+		return err
+	}
+	if !res.OK {
+		if res.Error != "" {
+			return errors.New(res.Error)
+		}
+		return errors.New("扩展保存失败")
+	}
+
+	a.relay.UpdateProfileLocal(uid, func(p *model.LiveProfile) {
+		if len(selectionPatch) > 0 {
+			for k, sel := range selectionPatch {
+				setCarrierSelectedInWorkspace(&p.Workspace, k, sel)
+			}
+		}
+		if len(placementsPatch) > 0 {
+			if p.HubMeta.Placements == nil {
+				p.HubMeta.Placements = map[string]model.CarrierPlacement{}
+			}
+			for k, pl := range placementsPatch {
+				p.HubMeta.Placements[k] = clonePlacement(pl)
+			}
+		}
+	})
+	return nil
+}
+
 func (a *HubApp) executeZones(onlyZoneID string) model.GlobalActionResult {
-	settings := a.store.Snapshot()
-	profiles := a.relay.ProfilesSnapshot()
-	displays, _ := a.displaysSnapshot()
-	plan := coordinator.PlanZones(settings, profiles, displays, onlyZoneID)
+	settings, profiles, _, plan := a.currentPlan(onlyZoneID)
 
 	profMap := make(map[string]model.LiveProfile, len(profiles))
 	for _, p := range profiles {
@@ -391,11 +530,11 @@ func (a *HubApp) executeZones(onlyZoneID string) model.GlobalActionResult {
 	wg.Wait()
 
 	// Apply cross-profile Z-order (back-to-front) for cascade and stack zones
-	for _, z := range settings.Zones {
-		if onlyZoneID != "" && z.ID != onlyZoneID {
+	for _, zp := range plan.ZoneProjections {
+		if onlyZoneID != "" && zp.Zone.ID != onlyZoneID {
 			continue
 		}
-		targets := plan.ZOrderByZone[z.ID]
+		targets := plan.ZOrderByZone[zp.Zone.ID]
 		if len(targets) <= 1 {
 			continue
 		}
@@ -446,10 +585,7 @@ func (a *HubApp) executeZones(onlyZoneID string) model.GlobalActionResult {
 }
 
 func (a *HubApp) alignAllZones() model.GlobalActionResult {
-	settings := a.store.Snapshot()
-	profiles := a.relay.ProfilesSnapshot()
-	displays, _ := a.displaysSnapshot()
-	plan := coordinator.PlanZones(settings, profiles, displays, "")
+	settings, profiles, _, plan := a.currentPlan("")
 
 	if len(plan.RectsByProfile) == 0 {
 		res := model.GlobalActionResult{OK: false, Message: "没有可对齐的在线窗口"}
@@ -736,122 +872,354 @@ func setCarrierSelectedInWorkspace(ws *model.Workspace, carrierKey string, selec
 	return false
 }
 
-func (s HubService) AssignUnitZone(profileUID, carrierKey, zoneID string) (model.HubStateView, error) {
-	settings := s.app.store.Snapshot()
-	profiles := s.app.relay.ProfilesSnapshot()
-	projs, _ := coordinator.ProjectWindowUnits(settings, profiles)
-
-	nextOrder := 0
-	for _, zp := range projs {
-		if zp.Zone.ID == zoneID {
-			nextOrder = len(zp.Units)
-			break
+func findProjectionInPlan(plan coordinator.PlanResult, zoneKey string) (model.ZoneProjection, bool) {
+	for _, zp := range plan.ZoneProjections {
+		if zp.Zone.ID == zoneKey {
+			return zp, true
 		}
 	}
-
-	prof, ok := s.app.relay.GetProfile(profileUID)
-	if !ok {
-		return model.HubStateView{}, errors.New("Profile 已离线")
-	}
-
-	nextMeta := prof.HubMeta
-	if nextMeta.Placements == nil {
-		nextMeta.Placements = map[string]model.CarrierPlacement{}
-	}
-	nextMeta.Placements[carrierKey] = model.CarrierPlacement{
-		ZoneID:    zoneID,
-		ZoneOrder: nextOrder,
-	}
-	nextWs := prof.Workspace
-	wsChanged := setCarrierSelectedInWorkspace(&nextWs, carrierKey, zoneID != "none")
-
-	var wsArg *model.Workspace
-	if wsChanged {
-		wsArg = &nextWs
-	}
-	if err := s.app.pushProfileStateSync(profileUID, wsArg, &nextMeta); err != nil {
-		return model.HubStateView{}, fmt.Errorf("分配排版区失败（扩展未确认）: %w", err)
-	}
-
-	s.app.relay.UpdateProfileLocal(profileUID, func(p *model.LiveProfile) {
-		p.HubMeta = nextMeta
-		if wsChanged {
-			p.Workspace = nextWs
-		}
-	})
-	return s.app.buildStateView(), nil
+	return model.ZoneProjection{}, false
 }
 
-func (s HubService) ReorderZoneUnits(zoneID string, unitIDs []string) (model.HubStateView, error) {
-	byProfile := make(map[string][]struct {
-		key   string
-		order int
-	})
-	for idx, unitID := range unitIDs {
-		parts := strings.SplitN(unitID, "::", 2)
-		if len(parts) != 2 {
+func maxZoneOrderInProjection(zp model.ZoneProjection) int {
+	maxOrder := -1
+	for _, u := range zp.Units {
+		if u.ZoneOrder > maxOrder {
+			maxOrder = u.ZoneOrder
+		}
+	}
+	return maxOrder
+}
+
+func findUnitInPlan(plan coordinator.PlanResult, unitID string) (model.WindowUnit, bool) {
+	for _, zp := range plan.ZoneProjections {
+		for _, u := range zp.Units {
+			if u.ID == unitID {
+				return u, true
+			}
+		}
+	}
+	for _, u := range plan.UnassignedUnits {
+		if u.ID == unitID {
+			return u, true
+		}
+	}
+	return model.WindowUnit{}, false
+}
+
+func resolveFreeformRectForTarget(
+	u model.WindowUnit,
+	targetZone model.ZoneProjection,
+	plan coordinator.PlanResult,
+	winBorderComp bool,
+) *model.Rect {
+	if targetZone.Zone.Strategy.Type != "freeform" {
+		return nil
+	}
+	if u.FreeformRect != nil {
+		cp := *u.FreeformRect
+		return &cp
+	}
+	if planned, ok := plan.PlannedRectByUnit[u.ID]; ok {
+		snap := coordinator.SnapshotFreeformRect(planned, targetZone.WorkArea, winBorderComp)
+		return &snap
+	}
+	return nil
+}
+
+func resolveActiveZoneKey(projections []model.ZoneProjection, trackedUnitIDs []string, fallbackRule model.ZoneRule) string {
+	tracked := make(map[string]bool, len(trackedUnitIDs))
+	for _, id := range trackedUnitIDs {
+		tracked[id] = true
+	}
+	if len(tracked) > 0 {
+		for _, zp := range projections {
+			for _, u := range zp.Units {
+				if tracked[u.ID] {
+					return zp.Zone.ID
+				}
+			}
+		}
+	}
+	derived := model.DeriveZoneKey(fallbackRule)
+	for _, zp := range projections {
+		if zp.Zone.ID == derived {
+			return zp.Zone.ID
+		}
+	}
+	return ""
+}
+
+type profilePatchBatch struct {
+	expectedPresetID string
+	selection        map[string]bool
+	placements       map[string]model.CarrierPlacement
+}
+
+func (a *HubApp) applyProfileBatches(batches map[string]*profilePatchBatch) (int, []string) {
+	var (
+		mu      sync.Mutex
+		wg      sync.WaitGroup
+		okCount int
+		errs    []string
+	)
+	for uid, batch := range batches {
+		prof, ok := a.relay.GetProfile(uid)
+		if !ok {
+			mu.Lock()
+			errs = append(errs, fmt.Sprintf("%s: Profile 已离线", uid))
+			mu.Unlock()
 			continue
 		}
-		byProfile[parts[0]] = append(byProfile[parts[0]], struct {
-			key   string
-			order int
-		}{key: parts[1], order: idx})
-	}
-
-	var (
-		mu   sync.Mutex
-		wg   sync.WaitGroup
-		errs []string
-	)
-
-	for uid, updates := range byProfile {
-		prof, ok := s.app.relay.GetProfile(uid)
-		if !ok {
-			errs = append(errs, fmt.Sprintf("%s: Profile 已离线", uid))
-			continue
+		if batch.expectedPresetID == "" {
+			batch.expectedPresetID = prof.Workspace.ActivePresetID
 		}
 		wg.Add(1)
-		go func(p model.LiveProfile, ups []struct {
-			key   string
-			order int
-		}) {
+		go func(p model.LiveProfile, b *profilePatchBatch) {
 			defer wg.Done()
-			nextMeta := p.HubMeta
-			if nextMeta.Placements == nil {
-				nextMeta.Placements = map[string]model.CarrierPlacement{}
-			}
-			nextWs := p.Workspace
-			var wsChanged bool
-			for _, u := range ups {
-				nextMeta.Placements[u.key] = model.CarrierPlacement{
-					ZoneID:    zoneID,
-					ZoneOrder: u.order,
-				}
-				if setCarrierSelectedInWorkspace(&nextWs, u.key, zoneID != "none") {
-					wsChanged = true
-				}
-			}
-			var wsArg *model.Workspace
-			if wsChanged {
-				wsArg = &nextWs
-			}
-			if err := s.app.pushProfileStateSync(p.UID, wsArg, &nextMeta); err != nil {
+			if err := a.pushProfilePatchSync(p.UID, b.expectedPresetID, b.selection, b.placements); err != nil {
 				mu.Lock()
 				errs = append(errs, fmt.Sprintf("%s: %v", p.Alias, err))
 				mu.Unlock()
 				return
 			}
-			s.app.relay.UpdateProfileLocal(p.UID, func(lp *model.LiveProfile) {
-				lp.HubMeta = nextMeta
-				if wsChanged {
-					lp.Workspace = nextWs
-				}
-			})
-		}(prof, updates)
+			mu.Lock()
+			okCount++
+			mu.Unlock()
+		}(prof, batch)
 	}
 	wg.Wait()
+	return okCount, errs
+}
+
+func (s HubService) CreateDraftZone() model.HubStateView {
+	s.app.addDraftZone()
+	view := s.app.buildStateView()
+	_ = stateEvent.Broadcast(view)
+	return view
+}
+
+func (s HubService) UpdateZoneRule(zoneKey string, rule model.ZoneRule) (model.ZoneMutationResult, error) {
+	norm := model.NormalizeZoneRule(rule)
+
+	if strings.HasPrefix(zoneKey, "draft-") {
+		if norm.Strategy.Type == "freeform" {
+			return model.ZoneMutationResult{}, errors.New("freeform 仅能通过「从桌面捕获布局」产生，不支持从普通区切入")
+		}
+		if _, ok := s.app.updateDraftZone(zoneKey, norm); !ok {
+			view := s.app.buildStateView()
+			_ = stateEvent.Broadcast(view)
+			return model.ZoneMutationResult{State: view}, errors.New("目标排版区已变化，请刷新后重试")
+		}
+		view := s.app.buildStateView()
+		_ = stateEvent.Broadcast(view)
+		return model.ZoneMutationResult{State: view, ActiveZoneKey: zoneKey}, nil
+	}
+
+	_, _, _, plan := s.app.currentPlan("")
+	zp, found := findProjectionInPlan(plan, zoneKey)
+	if !found {
+		view := s.app.buildStateView()
+		_ = stateEvent.Broadcast(view)
+		return model.ZoneMutationResult{State: view}, errors.New("目标排版区已变化，请刷新后重试")
+	}
+
+	if zp.Zone.Strategy.Type != "freeform" && norm.Strategy.Type == "freeform" {
+		return model.ZoneMutationResult{}, errors.New("freeform 仅能通过「从桌面捕获布局」产生，不支持从普通区切入")
+	}
+
+	batches := make(map[string]*profilePatchBatch)
+	trackedIDs := make([]string, 0, len(zp.Units))
+	for _, u := range zp.Units {
+		trackedIDs = append(trackedIDs, u.ID)
+		b := batches[u.ProfileUID]
+		if b == nil {
+			b = &profilePatchBatch{placements: make(map[string]model.CarrierPlacement)}
+			batches[u.ProfileUID] = b
+		}
+		rCopy := norm
+		var ff *model.Rect
+		if norm.Strategy.Type == "freeform" && u.FreeformRect != nil {
+			cp := *u.FreeformRect
+			ff = &cp
+		}
+		b.placements[u.CarrierKey] = model.CarrierPlacement{
+			Zone:         &rCopy,
+			ZoneOrder:    u.ZoneOrder,
+			FreeformRect: ff,
+		}
+	}
+
+	_, errs := s.app.applyProfileBatches(batches)
+	view := s.app.buildStateView()
+	_ = stateEvent.Broadcast(view)
+	activeKey := resolveActiveZoneKey(view.ZoneProjections, trackedIDs, norm)
+	res := model.ZoneMutationResult{State: view, ActiveZoneKey: activeKey}
+	if len(errs) > 0 {
+		return res, fmt.Errorf("部分规则保存失败（扩展未确认）: %s", joinErrors(errs))
+	}
+	return res, nil
+}
+
+func (s HubService) MergeZoneInto(sourceZoneKey, targetZoneKey string) (model.ZoneMutationResult, error) {
+	if sourceZoneKey == targetZoneKey {
+		return model.ZoneMutationResult{}, errors.New("源排版区与目标排版区相同")
+	}
+
+	settings, _, _, plan := s.app.currentPlan("")
+	srcZP, srcOK := findProjectionInPlan(plan, sourceZoneKey)
+	dstZP, dstOK := findProjectionInPlan(plan, targetZoneKey)
+	if !srcOK || !dstOK {
+		view := s.app.buildStateView()
+		_ = stateEvent.Broadcast(view)
+		return model.ZoneMutationResult{State: view}, errors.New("目标排版区已变化，请刷新后重试")
+	}
+
+	targetRule := model.NormalizeZoneRule(dstZP.Zone.Rule())
+	if len(srcZP.Units) == 0 {
+		if strings.HasPrefix(sourceZoneKey, "draft-") {
+			s.app.removeDraftZone(sourceZoneKey)
+		}
+		view := s.app.buildStateView()
+		_ = stateEvent.Broadcast(view)
+		return model.ZoneMutationResult{State: view, ActiveZoneKey: targetZoneKey}, nil
+	}
+
+	nextOrder := maxZoneOrderInProjection(dstZP) + 1
+	batches := make(map[string]*profilePatchBatch)
+	trackedIDs := make([]string, 0, len(srcZP.Units)+len(dstZP.Units))
+	for _, u := range dstZP.Units {
+		trackedIDs = append(trackedIDs, u.ID)
+	}
+
+	for i, u := range srcZP.Units {
+		trackedIDs = append(trackedIDs, u.ID)
+		b := batches[u.ProfileUID]
+		if b == nil {
+			b = &profilePatchBatch{placements: make(map[string]model.CarrierPlacement)}
+			batches[u.ProfileUID] = b
+		}
+		rCopy := targetRule
+		ff := resolveFreeformRectForTarget(u, dstZP, plan, settings.Global.WinBorderComp)
+		b.placements[u.CarrierKey] = model.CarrierPlacement{
+			Zone:         &rCopy,
+			ZoneOrder:    nextOrder + i,
+			FreeformRect: ff,
+		}
+	}
+
+	okCount, errs := s.app.applyProfileBatches(batches)
+	if okCount > 0 && strings.HasPrefix(targetZoneKey, "draft-") {
+		s.app.removeDraftZone(targetZoneKey)
+	}
+	view := s.app.buildStateView()
+	_ = stateEvent.Broadcast(view)
+	activeKey := resolveActiveZoneKey(view.ZoneProjections, trackedIDs, targetRule)
+	res := model.ZoneMutationResult{State: view, ActiveZoneKey: activeKey}
+	if len(errs) > 0 {
+		return res, fmt.Errorf("部分合并失败（扩展未确认）: %s", joinErrors(errs))
+	}
+	return res, nil
+}
+
+func (s HubService) AssignUnitZone(profileUID, carrierKey, targetZoneKey string) (model.HubStateView, error) {
+	prof, ok := s.app.relay.GetProfile(profileUID)
+	if !ok {
+		return model.HubStateView{}, errors.New("Profile 已离线")
+	}
+
+	if targetZoneKey == "none" {
+		if err := s.app.pushProfilePatchSync(profileUID, prof.Workspace.ActivePresetID, map[string]bool{carrierKey: false}, nil); err != nil {
+			return model.HubStateView{}, fmt.Errorf("移出排版区失败（扩展未确认）: %w", err)
+		}
+		view := s.app.buildStateView()
+		_ = stateEvent.Broadcast(view)
+		return view, nil
+	}
+
+	settings, _, _, plan := s.app.currentPlan("")
+	targetZP, found := findProjectionInPlan(plan, targetZoneKey)
+	if !found {
+		view := s.app.buildStateView()
+		_ = stateEvent.Broadcast(view)
+		return view, errors.New("目标排版区已变化，请刷新后重试")
+	}
+
+	targetRule := model.NormalizeZoneRule(targetZP.Zone.Rule())
+	nextOrder := maxZoneOrderInProjection(targetZP) + 1
+	unitID := profileUID + "::" + carrierKey
+	u, _ := findUnitInPlan(plan, unitID)
+	ff := resolveFreeformRectForTarget(u, targetZP, plan, settings.Global.WinBorderComp)
+
+	rCopy := targetRule
+	placements := map[string]model.CarrierPlacement{
+		carrierKey: {
+			Zone:         &rCopy,
+			ZoneOrder:    nextOrder,
+			FreeformRect: ff,
+		},
+	}
+	selection := map[string]bool{carrierKey: true}
+
+	if err := s.app.pushProfilePatchSync(profileUID, prof.Workspace.ActivePresetID, selection, placements); err != nil {
+		return model.HubStateView{}, fmt.Errorf("分配排版区失败（扩展未确认）: %w", err)
+	}
+	if strings.HasPrefix(targetZoneKey, "draft-") {
+		s.app.removeDraftZone(targetZoneKey)
+	}
+	view := s.app.buildStateView()
+	_ = stateEvent.Broadcast(view)
+	return view, nil
+}
+
+func (s HubService) ReorderZoneUnits(targetZoneKey string, unitIDs []string) (model.HubStateView, error) {
+	settings, _, _, plan := s.app.currentPlan("")
+	targetZP, found := findProjectionInPlan(plan, targetZoneKey)
+	if !found {
+		view := s.app.buildStateView()
+		_ = stateEvent.Broadcast(view)
+		return view, errors.New("目标排版区已变化，请刷新后重试")
+	}
+
+	targetRule := model.NormalizeZoneRule(targetZP.Zone.Rule())
+	batches := make(map[string]*profilePatchBatch)
+
+	for idx, unitID := range unitIDs {
+		parts := strings.SplitN(unitID, "::", 2)
+		if len(parts) != 2 {
+			continue
+		}
+		uid, key := parts[0], parts[1]
+		b := batches[uid]
+		if b == nil {
+			b = &profilePatchBatch{
+				selection:  make(map[string]bool),
+				placements: make(map[string]model.CarrierPlacement),
+			}
+			batches[uid] = b
+		}
+
+		u, exists := findUnitInPlan(plan, unitID)
+		ff := resolveFreeformRectForTarget(u, targetZP, plan, settings.Global.WinBorderComp)
+		if !exists || !u.Selected {
+			b.selection[key] = true
+		}
+
+		rCopy := targetRule
+		b.placements[key] = model.CarrierPlacement{
+			Zone:         &rCopy,
+			ZoneOrder:    idx,
+			FreeformRect: ff,
+		}
+	}
+
+	okCount, errs := s.app.applyProfileBatches(batches)
+	if okCount > 0 && strings.HasPrefix(targetZoneKey, "draft-") {
+		s.app.removeDraftZone(targetZoneKey)
+	}
 
 	view := s.app.buildStateView()
+	_ = stateEvent.Broadcast(view)
 	if len(errs) > 0 {
 		return view, fmt.Errorf("部分排序保存失败（扩展未确认）: %s", joinErrors(errs))
 	}
@@ -867,22 +1235,175 @@ func (s HubService) UpdateGlobalSettings(g model.GlobalDesktopSettings) (model.H
 	return view, nil
 }
 
-func (s HubService) SaveZone(z model.LayoutZone) (model.HubStateView, error) {
-	if _, err := s.app.store.SaveZone(z); err != nil {
-		return model.HubStateView{}, err
+func (s HubService) DeleteZone(zoneKey string) (model.HubStateView, error) {
+	if strings.HasPrefix(zoneKey, "draft-") {
+		s.app.removeDraftZone(zoneKey)
+		view := s.app.buildStateView()
+		_ = stateEvent.Broadcast(view)
+		return view, nil
 	}
+
+	_, _, _, plan := s.app.currentPlan("")
+	zp, found := findProjectionInPlan(plan, zoneKey)
+	if !found {
+		view := s.app.buildStateView()
+		_ = stateEvent.Broadcast(view)
+		return view, errors.New("目标排版区已变化，请刷新后重试")
+	}
+
+	batches := make(map[string]*profilePatchBatch)
+	for _, u := range zp.Units {
+		b := batches[u.ProfileUID]
+		if b == nil {
+			b = &profilePatchBatch{selection: make(map[string]bool)}
+			batches[u.ProfileUID] = b
+		}
+		b.selection[u.CarrierKey] = false
+	}
+
+	_, errs := s.app.applyProfileBatches(batches)
 	view := s.app.buildStateView()
 	_ = stateEvent.Broadcast(view)
+	if len(errs) > 0 {
+		return view, fmt.Errorf("部分窗口移出失败（扩展未确认）: %s", joinErrors(errs))
+	}
 	return view, nil
 }
 
-func (s HubService) DeleteZone(zoneID string) (model.HubStateView, error) {
-	if err := s.app.store.DeleteZone(zoneID); err != nil {
-		return model.HubStateView{}, err
+func (s HubService) CaptureDesktopLayout() (model.GlobalActionResult, error) {
+	settings, profiles, displays, plan := s.app.currentPlan("")
+
+	existingOnlineRules := make([]model.ZoneRule, 0, len(plan.ZoneProjections))
+	for _, zp := range plan.ZoneProjections {
+		if strings.HasPrefix(zp.Zone.ID, "draft-") || zp.Zone.Strategy.Type == "freeform" {
+			continue
+		}
+		existingOnlineRules = append(existingOnlineRules, zp.Zone.Rule())
 	}
-	view := s.app.buildStateView()
-	_ = stateEvent.Broadcast(view)
-	return view, nil
+
+	online := make([]model.LiveProfile, 0, len(profiles))
+	for _, p := range profiles {
+		if !p.Paused {
+			online = append(online, p)
+		}
+	}
+	if len(online) == 0 {
+		res := model.GlobalActionResult{OK: false, Message: "没有在线的 Profile 可捕获桌面布局"}
+		s.app.emitToast(res.Message, true)
+		return res, nil
+	}
+
+	var (
+		mu              sync.Mutex
+		wg              sync.WaitGroup
+		capturedProfs   int
+		capturedWindows int
+		ignoredUnbound  int
+		skippedPresets  []string
+		errs            []string
+	)
+
+	for _, prof := range online {
+		wg.Add(1)
+		go func(p model.LiveProfile) {
+			defer wg.Done()
+			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+			cmdRes, err := s.app.relay.SendCommand(ctx, p.UID, "CAPTURE_DESKTOP_BOUNDS", nil)
+			cancel()
+			if err != nil {
+				mu.Lock()
+				errs = append(errs, fmt.Sprintf("%s: %v", p.Alias, err))
+				mu.Unlock()
+				return
+			}
+			if !cmdRes.OK {
+				mu.Lock()
+				errs = append(errs, fmt.Sprintf("%s: %s", p.Alias, cmdRes.Error))
+				mu.Unlock()
+				return
+			}
+
+			var capPayload coordinator.CaptureBoundsPayload
+			if err := json.Unmarshal(cmdRes.Data, &capPayload); err != nil {
+				mu.Lock()
+				errs = append(errs, fmt.Sprintf("%s: 解析捕获数据失败", p.Alias))
+				mu.Unlock()
+				return
+			}
+
+			inferred := coordinator.InferProfileLayout(p, capPayload, displays, settings.Global.WinBorderComp, existingOnlineRules)
+			if !inferred.Changed {
+				mu.Lock()
+				ignoredUnbound += inferred.UnboundWindowCount
+				mu.Unlock()
+				return
+			}
+
+			if err := s.app.pushProfilePatchSync(p.UID, capPayload.ActivePresetID, nil, inferred.PlacementsPatch); err != nil {
+				mu.Lock()
+				if strings.Contains(err.Error(), "方案已切换") {
+					skippedPresets = append(skippedPresets, p.Alias)
+				} else {
+					errs = append(errs, fmt.Sprintf("%s: %v", p.Alias, err))
+				}
+				mu.Unlock()
+				return
+			}
+
+			mu.Lock()
+			capturedProfs++
+			capturedWindows += inferred.CapturedWindows
+			ignoredUnbound += inferred.UnboundWindowCount
+			mu.Unlock()
+		}(prof)
+	}
+	wg.Wait()
+
+	s.app.broadcastState()
+
+	allErrs := append([]string(nil), errs...)
+	for _, alias := range skippedPresets {
+		allErrs = append(allErrs, fmt.Sprintf("%s: 捕获期间扩展方案已切换，已跳过写回", alias))
+	}
+
+	if capturedProfs == 0 && len(allErrs) > 0 {
+		res := model.GlobalActionResult{
+			OK:      false,
+			Message: "捕获桌面布局失败：" + joinErrors(allErrs),
+			Errors:  allErrs,
+		}
+		s.app.emitToast(res.Message, true)
+		return res, nil
+	}
+
+	var msg string
+	if capturedProfs == 0 {
+		msg = "未检测到可捕获的已打开方案窗口"
+		if ignoredUnbound > 0 {
+			msg += fmt.Sprintf("（忽略 %d 个未加入方案的临时窗口）", ignoredUnbound)
+		}
+	} else {
+		msg = fmt.Sprintf("已捕获 %d 个 Profile 共 %d 个窗口布局", capturedProfs, capturedWindows)
+		if ignoredUnbound > 0 {
+			msg += fmt.Sprintf("，忽略 %d 个未在方案中的临时窗口", ignoredUnbound)
+		}
+		if len(skippedPresets) > 0 {
+			msg += fmt.Sprintf("，跳过 %d 个已切换方案的号（%s）", len(skippedPresets), strings.Join(skippedPresets, "、"))
+		}
+		if len(errs) > 0 {
+			msg += fmt.Sprintf("，%d 个失败：%s", len(errs), joinErrors(errs))
+		}
+	}
+
+	res := model.GlobalActionResult{
+		OK:           true,
+		Message:      msg,
+		TotalAligned: capturedWindows,
+		ProfileCount: capturedProfs,
+		Errors:       allErrs,
+	}
+	s.app.emitToast(res.Message, false)
+	return res, nil
 }
 
 func (s HubService) ReadActiveWindowRect() (model.Rect, error) {

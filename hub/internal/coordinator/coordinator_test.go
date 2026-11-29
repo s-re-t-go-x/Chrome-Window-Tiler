@@ -6,76 +6,323 @@ import (
 	"chrome-window-tiler-hub/internal/model"
 )
 
-func TestProjectWindowUnitsFollowsExtensionSelectionAndZoneStickers(t *testing.T) {
-	settings := model.DefaultHubSettings()
-	z2 := model.DefaultZone("zone-2", "副屏叠放")
-	settings.Zones = append(settings.Zones, z2)
+func TestDuckTypedZoneAggregationAndDeterminism(t *testing.T) {
+	displays := []model.DisplayInfo{
+		{
+			ID:       1,
+			Label:    "主屏",
+			Primary:  true,
+			Bounds:   model.Rect{Left: 0, Top: 0, Width: 1920, Height: 1080},
+			WorkArea: model.Rect{Left: 0, Top: 0, Width: 1920, Height: 1040},
+		},
+	}
+
+	ruleAt := func(left int, name string) *model.ZoneRule {
+		return &model.ZoneRule{
+			Name: name,
+			Anchor: model.ZoneAnchor{
+				Type:      "fixedRect",
+				FixedRect: model.Rect{Left: left, Top: 0, Width: 654, Height: 520},
+			},
+			Strategy: model.ZoneStrategy{Type: "tile", Gap: 0, WrapMode: "anchor"},
+		}
+	}
+
+	// Non-transitive tolerance test: 0 / 8 / 16px across different connection orders.
+	// Canonical sort always puts left=0 first (bucket 1 absorbs 0 and 8), then 16 starts bucket 2.
+	makeProfiles := func(connectedOrder []int64) []model.LiveProfile {
+		return []model.LiveProfile{
+			{
+				UID:         "p3",
+				Alias:       "号3",
+				Color:       "#7c3aed",
+				ConnectedAt: connectedOrder[2],
+				Workspace: model.Workspace{
+					Version:        2,
+					ActivePresetID: "pr3",
+					Presets: []model.Preset{{
+						ID:               "pr3",
+						IndependentSlots: []model.Slot{{ID: "s3", Name: "C", URL: "https://c.com", Selected: model.BoolPtr(true)}},
+					}},
+				},
+				HubMeta: model.HubMeta{
+					Placements: map[string]model.CarrierPlacement{
+						"ind-s3": {Zone: ruleAt(16, ""), ZoneOrder: 0},
+					},
+				},
+			},
+			{
+				UID:         "p2",
+				Alias:       "号2",
+				Color:       "#0f8a5f",
+				ConnectedAt: connectedOrder[1],
+				Workspace: model.Workspace{
+					Version:        2,
+					ActivePresetID: "pr2",
+					Presets: []model.Preset{{
+						ID:               "pr2",
+						IndependentSlots: []model.Slot{{ID: "s2", Name: "B", URL: "https://b.com", Selected: model.BoolPtr(true)}},
+					}},
+				},
+				HubMeta: model.HubMeta{
+					Placements: map[string]model.CarrierPlacement{
+						"ind-s2": {Zone: ruleAt(8, "第一排"), ZoneOrder: 0},
+					},
+				},
+			},
+			{
+				UID:         "p1",
+				Alias:       "号1",
+				Color:       "#2457d6",
+				ConnectedAt: connectedOrder[0],
+				Workspace: model.Workspace{
+					Version:        2,
+					ActivePresetID: "pr1",
+					Presets: []model.Preset{{
+						ID:               "pr1",
+						IndependentSlots: []model.Slot{{ID: "s1", Name: "A", URL: "https://a.com", Selected: model.BoolPtr(true)}},
+					}},
+				},
+				HubMeta: model.HubMeta{
+					Placements: map[string]model.CarrierPlacement{
+						"ind-s1": {Zone: ruleAt(0, ""), ZoneOrder: 0},
+					},
+				},
+			},
+		}
+	}
+
+	projA, _ := ProjectWindowUnits(makeProfiles([]int64{100, 200, 300}), nil, displays)
+	projB, _ := ProjectWindowUnits(makeProfiles([]int64{999, 10, 50}), nil, displays)
+
+	if len(projA) != 2 || len(projB) != 2 {
+		t.Fatalf("expected 2 zones in both orderings, got %d and %d", len(projA), len(projB))
+	}
+	if projA[0].Zone.ID != projB[0].Zone.ID || projA[1].Zone.ID != projB[1].Zone.ID {
+		t.Fatalf("zoneKeys must be deterministic regardless of ConnectedAt: %s/%s vs %s/%s",
+			projA[0].Zone.ID, projA[1].Zone.ID, projB[0].Zone.ID, projB[1].Zone.ID)
+	}
+	if len(projA[0].Units) != 2 || projA[0].Units[0].ProfileUID != "p1" || projA[0].Units[1].ProfileUID != "p2" {
+		t.Fatalf("expected p1 then p2 in bucket 0 sorted by ProfileUID, got %+v", projA[0].Units)
+	}
+	if projA[0].Zone.Name != "第一排" {
+		t.Fatalf("expected bucket 0 to adopt non-empty name '第一排', got %q", projA[0].Zone.Name)
+	}
+	if len(projA[1].Units) != 1 || projA[1].Units[0].ProfileUID != "p3" {
+		t.Fatalf("expected p3 in bucket 1, got %+v", projA[1].Units)
+	}
+}
+
+func TestInheritanceUnselectedPreservationAndDraftZones(t *testing.T) {
+	displays := []model.DisplayInfo{
+		{
+			ID:       1,
+			Label:    "主屏",
+			Primary:  true,
+			Bounds:   model.Rect{Left: 0, Top: 0, Width: 1920, Height: 1080},
+			WorkArea: model.Rect{Left: 0, Top: 0, Width: 1920, Height: 1040},
+		},
+	}
+
+	locked := model.Rect{Left: 100, Top: 80, Width: 600, Height: 480}
+	ffRect := model.Rect{Left: 33, Top: 44, Width: 500, Height: 400}
+	savedFFZone := model.ZoneRule{
+		Anchor:   model.ZoneAnchor{Type: "monitorArea", DisplayIndex: 0},
+		Strategy: model.ZoneStrategy{Type: "freeform"},
+	}
 
 	profiles := []model.LiveProfile{
 		{
-			UID:         "p1",
-			Alias:       "号1",
-			Color:       "#2457d6",
-			ConnectedAt: 100,
+			UID:   "p1",
+			Alias: "号1",
 			Workspace: model.Workspace{
 				Version:        2,
 				ActivePresetID: "pr1",
+				Options:        model.LayoutOptions{Gap: 6, WrapMode: "screenLeft"},
 				Presets: []model.Preset{{
-					ID: "pr1",
+					ID:                 "pr1",
+					AnchorMode:         "lockedBounds",
+					LockedAnchorBounds: &locked,
 					IndependentSlots: []model.Slot{
-						{ID: "s1", Name: "群A", URL: "https://a.com", Selected: model.BoolPtr(true)},
-						{ID: "s2", Name: "群B", URL: "https://b.com", Selected: model.BoolPtr(true)},
-						{ID: "s3", Name: "隐藏页", URL: "https://c.com", Selected: model.BoolPtr(false)},
-					},
-					Groups: []model.Group{
-						{
-							ID:       "g1",
-							Name:     "组1",
-							Selected: true,
-							Slots:    []model.Slot{{ID: "gs1", Name: "页1", URL: "https://d.com"}},
-						},
+						{ID: "s1", Name: "继承窗口", URL: "https://a.com", Selected: model.BoolPtr(true)},
+						{ID: "s2", Name: "暂不排版", URL: "https://b.com", Selected: model.BoolPtr(false)},
 					},
 				}},
 			},
 			HubMeta: model.HubMeta{
 				Placements: map[string]model.CarrierPlacement{
-					"ind-s2": {ZoneID: "zone-2", ZoneOrder: 0},
-					"grp-g1": {ZoneID: "zone-deleted", ZoneOrder: 0}, // deleted zone -> falls back to zone-1
+					"ind-s2": {Zone: &savedFFZone, ZoneOrder: 1, FreeformRect: &ffRect},
 				},
 			},
 		},
 		{
-			UID:         "p2-paused",
-			Alias:       "已暂停",
-			Paused:      true,
-			ConnectedAt: 200,
+			UID:    "p2",
+			Alias:  "已暂停",
+			Paused: true,
 			Workspace: model.Workspace{
 				Version:        2,
 				ActivePresetID: "pr2",
 				Presets: []model.Preset{{
 					ID:               "pr2",
-					IndependentSlots: []model.Slot{{ID: "sp1", Name: "暂停页", URL: "https://p.com", Selected: model.BoolPtr(true)}},
+					IndependentSlots: []model.Slot{{ID: "sp", Name: "暂停", URL: "https://p.com", Selected: model.BoolPtr(true)}},
 				}},
 			},
 		},
 	}
 
-	projections, unassigned := ProjectWindowUnits(settings, profiles)
-	if len(projections) != 2 {
-		t.Fatalf("expected 2 zone projections, got %d", len(projections))
+	draft := model.DefaultZone("draft-1", "草稿区")
+	projs, unassigned := ProjectWindowUnits(profiles, []model.LayoutZone{draft}, displays)
+
+	if len(projs) != 2 {
+		t.Fatalf("expected 1 active projection + 1 draft projection, got %d", len(projs))
 	}
-	if len(projections[0].Units) != 2 {
-		t.Fatalf("expected zone-1 to receive s1 + deleted-zone fallback grp-g1, got %d", len(projections[0].Units))
+	if projs[0].Zone.Anchor.Type != "fixedRect" || projs[0].Zone.Anchor.FixedRect != locked || projs[0].Zone.Strategy.WrapMode != "screenLeft" {
+		t.Fatalf("expected lockedBounds inheritance, got %+v", projs[0].Zone)
 	}
-	if len(projections[1].Units) != 1 || projections[1].Units[0].CarrierKey != "ind-s2" {
-		t.Fatalf("expected zone-2 to receive ind-s2, got %+v", projections[1].Units)
+	if projs[1].Zone.ID != "draft-1" || len(projs[1].Units) != 0 {
+		t.Fatalf("expected draft-1 at end with 0 units, got %+v", projs[1])
 	}
-	if len(unassigned) != 1 || unassigned[0].CarrierKey != "ind-s3" {
-		t.Fatalf("expected ind-s3 in unassigned, got %+v", unassigned)
+	if len(unassigned) != 1 || unassigned[0].CarrierKey != "ind-s2" || unassigned[0].FreeformRect == nil || *unassigned[0].FreeformRect != ffRect {
+		t.Fatalf("expected unselected unit to retain FreeformRect in projection, got %+v", unassigned)
 	}
 }
 
-func TestPlanZonesMultiMonitorStrategiesAndSingleProfileSplit(t *testing.T) {
+func TestGridFixedCellZoneOrderKeepsRowTwoWhenProfileOneOffline(t *testing.T) {
+	displays := []model.DisplayInfo{
+		{
+			ID:       1,
+			Label:    "主屏",
+			Primary:  true,
+			Bounds:   model.Rect{Left: 0, Top: 0, Width: 1920, Height: 1080},
+			WorkArea: model.Rect{Left: 0, Top: 0, Width: 1920, Height: 1040},
+		},
+	}
+
+	gridRule := model.ZoneRule{
+		Anchor:   model.ZoneAnchor{Type: "monitorArea", DisplayIndex: 0, AreaPreset: "full"},
+		Strategy: model.ZoneStrategy{Type: "grid", Cols: 3, Rows: 2, Gap: 0},
+	}
+
+	// Only profile 2 is online, occupying row 2 (cells 3 and 4)
+	profiles := []model.LiveProfile{
+		{
+			UID:   "p2",
+			Alias: "号2",
+			Workspace: model.Workspace{
+				Version:        2,
+				ActivePresetID: "pr2",
+				Presets: []model.Preset{{
+					ID: "pr2",
+					IndependentSlots: []model.Slot{
+						{ID: "r2c0", Name: "R2C0", URL: "https://a.com", Selected: model.BoolPtr(true)},
+						{ID: "r2c1", Name: "R2C1", URL: "https://b.com", Selected: model.BoolPtr(true)},
+					},
+				}},
+			},
+			HubMeta: model.HubMeta{
+				Placements: map[string]model.CarrierPlacement{
+					"ind-r2c0": {Zone: &gridRule, ZoneOrder: 3},
+					"ind-r2c1": {Zone: &gridRule, ZoneOrder: 4},
+				},
+			},
+		},
+	}
+
+	plan := PlanZones(model.DefaultHubSettings(), profiles, nil, displays, "")
+	rMap := plan.RectsByProfile["p2"]
+	// 1920x1040 3x2 with winBorderComp=true -> cell height=513+7=520, row 2 top = 520
+	if rMap["ind-r2c0"].Top != 520 || rMap["ind-r2c0"].Left != -7 {
+		t.Fatalf("expected ind-r2c0 to stay in row 2 col 0 (Top=520, Left=-7), got %+v", rMap["ind-r2c0"])
+	}
+	if rMap["ind-r2c1"].Top != 520 || rMap["ind-r2c1"].Left != 633 {
+		t.Fatalf("expected ind-r2c1 to stay in row 2 col 1 (Top=520, Left=633), got %+v", rMap["ind-r2c1"])
+	}
+}
+
+func TestFreeformPositionsNoBorderShiftCrossMonitorClampAndOverflow(t *testing.T) {
+	displays := []model.DisplayInfo{
+		{
+			ID:       1,
+			Label:    "主屏",
+			Primary:  true,
+			Bounds:   model.Rect{Left: 0, Top: 0, Width: 2560, Height: 1440},
+			WorkArea: model.Rect{Left: 0, Top: 0, Width: 2560, Height: 1400},
+		},
+		{
+			ID:       2,
+			Label:    "小副屏",
+			Primary:  false,
+			Bounds:   model.Rect{Left: 2560, Top: 0, Width: 1280, Height: 720},
+			WorkArea: model.Rect{Left: 2560, Top: 0, Width: 1280, Height: 680},
+		},
+	}
+
+	ffDisplay0 := model.ZoneRule{
+		Anchor:   model.ZoneAnchor{Type: "monitorArea", DisplayIndex: 0, AreaPreset: "full"},
+		Strategy: model.ZoneStrategy{Type: "freeform"},
+	}
+
+	rA := model.Rect{Left: -7, Top: 0, Width: 700, Height: 500}
+	rC := model.Rect{Left: 1800, Top: 850, Width: 760, Height: 550}
+
+	// Simulate unchecking B: A and C remain untouched with zero border offset added
+	p := model.LiveProfile{
+		UID:   "p1",
+		Alias: "号1",
+		Workspace: model.Workspace{
+			Version:        2,
+			ActivePresetID: "pr1",
+			Presets: []model.Preset{{
+				ID: "pr1",
+				IndependentSlots: []model.Slot{
+					{ID: "a", Name: "A", URL: "https://a.com", Selected: model.BoolPtr(true)},
+					{ID: "b", Name: "B", URL: "https://b.com", Selected: model.BoolPtr(false)},
+					{ID: "c", Name: "C", URL: "https://c.com", Selected: model.BoolPtr(true)},
+					{ID: "d", Name: "D-new", URL: "https://d.com", Selected: model.BoolPtr(true)},
+				},
+			}},
+		},
+		HubMeta: model.HubMeta{
+			Placements: map[string]model.CarrierPlacement{
+				"ind-a":     {Zone: &ffDisplay0, ZoneOrder: 0, FreeformRect: &rA},
+				"ind-b":     {Zone: &ffDisplay0, ZoneOrder: 1, FreeformRect: &model.Rect{Left: 500, Top: 200, Width: 600, Height: 400}},
+				"ind-c":     {Zone: &ffDisplay0, ZoneOrder: 2, FreeformRect: &rC},
+				"ind-d":     {Zone: &ffDisplay0, ZoneOrder: 3, FreeformRect: nil},
+			},
+		},
+	}
+
+	plan := PlanZones(model.DefaultHubSettings(), []model.LiveProfile{p}, nil, displays, "")
+	rMap := plan.RectsByProfile["p1"]
+	if rMap["ind-a"] != rA {
+		t.Fatalf("expected ind-a exact restore %+v without extra 7px offset, got %+v", rA, rMap["ind-a"])
+	}
+	if rMap["ind-c"] != rC {
+		t.Fatalf("expected ind-c exact restore %+v, got %+v", rC, rMap["ind-c"])
+	}
+	if !rMap["ind-d"].Overflowed {
+		t.Fatalf("expected nil-FreeformRect unit ind-d to cascade with Overflowed=true, got %+v", rMap["ind-d"])
+	}
+
+	// Move freeform zone to smaller display 1 -> rC must be clamped safely inside 1280x680
+	ffDisplay1 := ffDisplay0
+	ffDisplay1.Anchor.DisplayIndex = 1
+	p.HubMeta.Placements["ind-c"] = model.CarrierPlacement{Zone: &ffDisplay1, ZoneOrder: 0, FreeformRect: &rC}
+	p.HubMeta.Placements["ind-a"] = model.CarrierPlacement{Zone: &ffDisplay1, ZoneOrder: 1, FreeformRect: &rA}
+	p.HubMeta.Placements["ind-d"] = model.CarrierPlacement{Zone: &ffDisplay1, ZoneOrder: 2, FreeformRect: nil}
+
+	plan2 := PlanZones(model.DefaultHubSettings(), []model.LiveProfile{p}, nil, displays, "")
+	rc2 := plan2.RectsByProfile["p1"]["ind-c"]
+	if rc2.Left+rc2.Width > 2560+1280+7 || rc2.Top+rc2.Height > 680+7 {
+		t.Fatalf("expected ind-c clamped within smaller monitor bounds, got %+v", rc2)
+	}
+	ra2 := plan2.RectsByProfile["p1"]["ind-a"]
+	if ra2.Left != 2560-7 || ra2.Top != 0 || ra2.Width != 700 || ra2.Height != 500 {
+		t.Fatalf("expected ind-a translated to display 1 relative pos, got %+v", ra2)
+	}
+}
+
+func TestPlanZonesMultiMonitorStrategies(t *testing.T) {
 	displays := []model.DisplayInfo{
 		{
 			ID:       1,
@@ -93,57 +340,32 @@ func TestPlanZonesMultiMonitorStrategiesAndSingleProfileSplit(t *testing.T) {
 		},
 	}
 
-	z1 := model.LayoutZone{
-		ID:   "z1",
-		Name: "主屏左半网格",
-		Anchor: model.ZoneAnchor{
-			Type:         "monitorArea",
-			DisplayIndex: 0,
-			AreaPreset:   "leftHalf",
-		},
-		Strategy: model.ZoneStrategy{
-			Type: "grid",
-			Cols: 1,
-			Rows: 2,
-			Gap:  0,
-		},
+	z1 := model.ZoneRule{
+		Name:     "主屏左半网格",
+		Anchor:   model.ZoneAnchor{Type: "monitorArea", DisplayIndex: 0, AreaPreset: "leftHalf"},
+		Strategy: model.ZoneStrategy{Type: "grid", Cols: 1, Rows: 2, Gap: 0},
 	}
-	z2 := model.LayoutZone{
-		ID:   "z2",
-		Name: "副屏阶梯叠放",
-		Anchor: model.ZoneAnchor{
-			Type:         "monitorArea",
-			DisplayIndex: 1,
-			AreaPreset:   "full",
-		},
-		Strategy: model.ZoneStrategy{
-			Type:    "cascade",
-			OffsetX: 30,
-			OffsetY: 30,
-		},
+	z2 := model.ZoneRule{
+		Name:     "副屏阶梯叠放",
+		Anchor:   model.ZoneAnchor{Type: "monitorArea", DisplayIndex: 1, AreaPreset: "full"},
+		Strategy: model.ZoneStrategy{Type: "cascade", OffsetX: 30, OffsetY: 30},
 	}
-	z3 := model.LayoutZone{
-		ID:   "z3",
-		Name: "固定同位叠放",
-		Anchor: model.ZoneAnchor{
-			Type:      "fixedRect",
-			FixedRect: model.Rect{Left: 1000, Top: 100, Width: 600, Height: 500},
-		},
+	z3 := model.ZoneRule{
+		Name:     "固定同位叠放",
+		Anchor:   model.ZoneAnchor{Type: "fixedRect", FixedRect: model.Rect{Left: 1000, Top: 100, Width: 600, Height: 500}},
 		Strategy: model.ZoneStrategy{Type: "stack"},
 	}
 
 	settings := model.HubSettings{
-		Version: 2,
+		Version: 3,
 		Global:  model.GlobalDesktopSettings{WinBorderComp: false},
-		Zones:   []model.LayoutZone{z1, z2, z3},
 	}
 
 	profiles := []model.LiveProfile{
 		{
-			UID:         "p1",
-			Alias:       "号1",
-			Color:       "#2457d6",
-			ConnectedAt: 10,
+			UID:   "p1",
+			Alias: "号1",
+			Color: "#2457d6",
 			Workspace: model.Workspace{
 				Version:        2,
 				ActivePresetID: "pr1",
@@ -160,35 +382,33 @@ func TestPlanZonesMultiMonitorStrategiesAndSingleProfileSplit(t *testing.T) {
 			},
 			HubMeta: model.HubMeta{
 				Placements: map[string]model.CarrierPlacement{
-					"ind-a": {ZoneID: "z1", ZoneOrder: 0},
-					"ind-b": {ZoneID: "z2", ZoneOrder: 0},
-					"ind-c": {ZoneID: "z2", ZoneOrder: 1},
-					"ind-d": {ZoneID: "z3", ZoneOrder: 0},
-					"ind-e": {ZoneID: "z3", ZoneOrder: 1},
+					"ind-a": {Zone: &z1, ZoneOrder: 0},
+					"ind-b": {Zone: &z2, ZoneOrder: 0},
+					"ind-c": {Zone: &z2, ZoneOrder: 1},
+					"ind-d": {Zone: &z3, ZoneOrder: 0},
+					"ind-e": {Zone: &z3, ZoneOrder: 1},
 				},
 			},
 		},
 	}
 
-	plan := PlanZones(settings, profiles, displays, "")
+	plan := PlanZones(settings, profiles, nil, displays, "")
 	if plan.TotalAligned != 5 {
 		t.Fatalf("expected 5 aligned windows, got %d", plan.TotalAligned)
 	}
 
 	rMap := plan.RectsByProfile["p1"]
-	// z1 leftHalf 960x1040 1x2 grid -> 960x520 @ (0,0)
 	if rMap["ind-a"].Width != 960 || rMap["ind-a"].Height != 520 || rMap["ind-a"].Left != 0 {
 		t.Fatalf("unexpected z1 rect: %+v", rMap["ind-a"])
 	}
-	// z2 negative-coord left monitor cascade -> ind-b at (-1920,0), ind-c at (-1890,30)
 	if rMap["ind-b"].Left != -1920 || rMap["ind-c"].Left != -1890 || rMap["ind-c"].Top != 30 {
 		t.Fatalf("unexpected z2 cascade rects: b=%+v c=%+v", rMap["ind-b"], rMap["ind-c"])
 	}
-	// z3 stack -> exact same rect, plus back-to-front Z-order [ind-e, ind-d]
 	if rMap["ind-d"] != rMap["ind-e"] || rMap["ind-d"].Left != 1000 {
 		t.Fatalf("unexpected z3 stack rects: d=%+v e=%+v", rMap["ind-d"], rMap["ind-e"])
 	}
-	zOrder := plan.ZOrderByZone["z3"]
+	z3Key := model.DeriveZoneKey(z3)
+	zOrder := plan.ZOrderByZone[z3Key]
 	if len(zOrder) != 2 || zOrder[0].CarrierKey != "ind-e" || zOrder[1].CarrierKey != "ind-d" {
 		t.Fatalf("unexpected z3 ZOrder: %+v", zOrder)
 	}
@@ -224,8 +444,8 @@ func TestResolveZoneRectsCustomTileSizeFitsZeroOverflow(t *testing.T) {
 			TileHeight: 450,
 		},
 	}
-
-	rects, _, _ := ResolveZoneRects(zone, 12, displays, true, nil)
+	units := make([]model.WindowUnit, 12)
+	rects, _, _ := ResolveZoneRects(zone, units, displays, true, nil)
 	if len(rects) != 12 {
 		t.Fatalf("expected 12 rects, got %d", len(rects))
 	}

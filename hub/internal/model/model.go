@@ -1,6 +1,8 @@
 package model
 
 import (
+	"crypto/sha256"
+	"encoding/hex"
 	"fmt"
 	"strings"
 	"time"
@@ -80,6 +82,8 @@ type SlotBinding struct {
 
 // ---------------- Multi-Zone & Zero-Cache Hub Models ----------------
 
+const ZoneEquivTolPx = 8
+
 type GlobalDesktopSettings struct {
 	WinBorderComp      bool `json:"winBorderComp"`
 	MinimizeUnselected bool `json:"minimizeUnselected"`
@@ -93,7 +97,7 @@ type ZoneAnchor struct {
 }
 
 type ZoneStrategy struct {
-	Type       string `json:"type"`                 // "tile" | "grid" | "cascade" | "stack"
+	Type       string `json:"type"`                 // "tile" | "grid" | "cascade" | "stack" | "freeform"
 	Gap        int    `json:"gap"`                  // px gap for tile/grid
 	WrapMode   string `json:"wrapMode"`             // "anchor" | "screenLeft" for tile
 	Cols       int    `json:"cols"`                 // grid cols
@@ -104,23 +108,46 @@ type ZoneStrategy struct {
 	TileHeight int    `json:"tileHeight,omitempty"` // optional custom window height for tile
 }
 
-type LayoutZone struct {
-	ID       string       `json:"id"`
+// ZoneRule describes the shape and identity attributes of a layout zone (without persistent ID).
+type ZoneRule struct {
 	Name     string       `json:"name"`
 	Anchor   ZoneAnchor   `json:"anchor"`
 	Strategy ZoneStrategy `json:"strategy"`
 }
 
+type LayoutZone struct {
+	ID          string       `json:"id"`
+	Name        string       `json:"name"`
+	DisplayName string       `json:"displayName,omitempty"`
+	Anchor      ZoneAnchor   `json:"anchor"`
+	Strategy    ZoneStrategy `json:"strategy"`
+}
+
+func (z LayoutZone) EffectiveName() string {
+	if dn := strings.TrimSpace(z.DisplayName); dn != "" {
+		return dn
+	}
+	return strings.TrimSpace(z.Name)
+}
+
+func (z LayoutZone) Rule() ZoneRule {
+	return ZoneRule{
+		Name:     z.Name,
+		Anchor:   z.Anchor,
+		Strategy: z.Strategy,
+	}
+}
+
 type HubSettings struct {
 	Version int                   `json:"version"`
 	Global  GlobalDesktopSettings `json:"global"`
-	Zones   []LayoutZone          `json:"zones"`
 }
 
 // CarrierPlacement is opaque zone placement metadata stored inside each extension's HUB_META.
 type CarrierPlacement struct {
-	ZoneID    string `json:"zoneId"`
-	ZoneOrder int    `json:"zoneOrder"`
+	Zone         *ZoneRule `json:"zone,omitempty"`
+	ZoneOrder    int       `json:"zoneOrder"`
+	FreeformRect *Rect     `json:"freeformRect,omitempty"`
 }
 
 type HubMeta struct {
@@ -158,8 +185,9 @@ type WindowUnit struct {
 	Bound        bool   `json:"bound"`
 	FirstTabID   int    `json:"firstTabId"`
 	Selected     bool   `json:"selected"`
-	ZoneID       string `json:"zoneId"` // "none" when unassigned
+	ZoneID       string `json:"zoneId"` // runtime derived zoneKey, or "none" when unassigned
 	ZoneOrder    int    `json:"zoneOrder"`
+	FreeformRect *Rect  `json:"freeformRect,omitempty"`
 }
 
 type ZoneProjection struct {
@@ -190,6 +218,11 @@ type HubStateView struct {
 	Displays              []DisplayInfo            `json:"displays"`
 	DisplaySource         string                   `json:"displaySource"`
 	PreviewTilesByDisplay map[string][]PreviewTile `json:"previewTilesByDisplay"`
+}
+
+type ZoneMutationResult struct {
+	State         HubStateView `json:"state"`
+	ActiveZoneKey string       `json:"activeZoneKey"`
 }
 
 type ToastPayload struct {
@@ -241,37 +274,41 @@ func DefaultWorkspace() Workspace {
 	}
 }
 
-func DefaultZone(id, name string) LayoutZone {
-	return LayoutZone{
-		ID:   id,
-		Name: name,
+func DefaultDraftZoneRule() ZoneRule {
+	return ZoneRule{
+		Name: "",
 		Anchor: ZoneAnchor{
 			Type:         "monitorArea",
 			DisplayIndex: 0,
 			AreaPreset:   "full",
-			FixedRect:    Rect{Left: -7, Top: 0, Width: 654, Height: 520},
 		},
 		Strategy: ZoneStrategy{
-			Type:     "grid",
-			Gap:      0,
-			WrapMode: "anchor",
-			Cols:     3,
-			Rows:     2,
-			OffsetX:  28,
-			OffsetY:  28,
+			Type: "grid",
+			Cols: 3,
+			Rows: 2,
+			Gap:  0,
 		},
+	}
+}
+
+func DefaultZone(id, name string) LayoutZone {
+	r := DefaultDraftZoneRule()
+	r.Name = name
+	return LayoutZone{
+		ID:          id,
+		Name:        r.Name,
+		DisplayName: DefaultDisplayNameForRule(r),
+		Anchor:      r.Anchor,
+		Strategy:    r.Strategy,
 	}
 }
 
 func DefaultHubSettings() HubSettings {
 	return HubSettings{
-		Version: 2,
+		Version: 3,
 		Global: GlobalDesktopSettings{
 			WinBorderComp:      true,
 			MinimizeUnselected: false,
-		},
-		Zones: []LayoutZone{
-			DefaultZone("zone-1", "排版区 1"),
 		},
 	}
 }
@@ -444,93 +481,357 @@ func NormalizeWorkspace(ws Workspace) Workspace {
 	}
 }
 
-func NormalizeZone(z LayoutZone, fallbackIdx int) LayoutZone {
-	id := strings.TrimSpace(z.ID)
-	if id == "" {
-		id = fmt.Sprintf("zone-%d", fallbackIdx+1)
-	}
-	name := strings.TrimSpace(z.Name)
-	if name == "" {
-		name = fmt.Sprintf("排版区 %d", fallbackIdx+1)
+// NormalizeZoneRule trims Name and prunes fields unused by the active anchor/strategy types.
+func NormalizeZoneRule(r ZoneRule) ZoneRule {
+	name := strings.TrimSpace(r.Name)
+
+	sType := r.Strategy.Type
+	if sType != "tile" && sType != "grid" && sType != "cascade" && sType != "stack" && sType != "freeform" {
+		sType = "grid"
 	}
 
-	a := z.Anchor
-	if a.Type != "monitorArea" && a.Type != "fixedRect" && a.Type != "followActive" {
-		a.Type = "monitorArea"
-	}
-	if a.DisplayIndex < 0 {
-		a.DisplayIndex = 0
-	}
-	if a.AreaPreset != "leftHalf" && a.AreaPreset != "rightHalf" {
-		a.AreaPreset = "full"
-	}
-	a.FixedRect = NormalizeRect(a.FixedRect)
-
-	s := z.Strategy
-	if s.Type != "tile" && s.Type != "grid" && s.Type != "cascade" && s.Type != "stack" {
-		s.Type = "grid"
-	}
-	if s.WrapMode != "screenLeft" {
-		s.WrapMode = "anchor"
-	}
-	if s.Cols < 1 {
-		s.Cols = 3
-	}
-	if s.Cols > 12 {
-		s.Cols = 12
-	}
-	if s.Rows < 1 {
-		s.Rows = 2
-	}
-	if s.Rows > 12 {
-		s.Rows = 12
-	}
-	if s.OffsetX <= 0 {
-		s.OffsetX = 28
-	}
-	if s.OffsetY <= 0 {
-		s.OffsetY = 28
-	}
-	if s.TileWidth < 0 {
-		s.TileWidth = 0
-	} else if s.TileWidth > 0 {
-		s.TileWidth = max(200, min(3840, s.TileWidth))
-	}
-	if s.TileHeight < 0 {
-		s.TileHeight = 0
-	} else if s.TileHeight > 0 {
-		s.TileHeight = max(150, min(2160, s.TileHeight))
+	var a ZoneAnchor
+	if sType == "freeform" {
+		dispIdx := r.Anchor.DisplayIndex
+		if dispIdx < 0 {
+			dispIdx = 0
+		}
+		a = ZoneAnchor{
+			Type:         "monitorArea",
+			DisplayIndex: dispIdx,
+			AreaPreset:   "full",
+		}
+		return ZoneRule{
+			Name:   name,
+			Anchor: a,
+			Strategy: ZoneStrategy{
+				Type: "freeform",
+			},
+		}
 	}
 
-	return LayoutZone{
-		ID:       id,
+	aType := r.Anchor.Type
+	if aType != "monitorArea" && aType != "fixedRect" && aType != "followActive" {
+		aType = "monitorArea"
+	}
+	switch aType {
+	case "monitorArea":
+		dispIdx := r.Anchor.DisplayIndex
+		if dispIdx < 0 {
+			dispIdx = 0
+		}
+		preset := r.Anchor.AreaPreset
+		if preset != "leftHalf" && preset != "rightHalf" {
+			preset = "full"
+		}
+		a = ZoneAnchor{
+			Type:         "monitorArea",
+			DisplayIndex: dispIdx,
+			AreaPreset:   preset,
+		}
+	case "followActive":
+		a = ZoneAnchor{
+			Type: "followActive",
+		}
+	case "fixedRect":
+		fr := NormalizeRect(r.Anchor.FixedRect)
+		fr.Overflowed = false
+		a = ZoneAnchor{
+			Type:      "fixedRect",
+			FixedRect: fr,
+		}
+	}
+
+	var s ZoneStrategy
+	s.Type = sType
+	switch sType {
+	case "grid":
+		cols := r.Strategy.Cols
+		if cols < 1 {
+			cols = 3
+		} else if cols > 12 {
+			cols = 12
+		}
+		rows := r.Strategy.Rows
+		if rows < 1 {
+			rows = 2
+		} else if rows > 12 {
+			rows = 12
+		}
+		gap := max(-20, min(60, r.Strategy.Gap))
+		s.Cols = cols
+		s.Rows = rows
+		s.Gap = gap
+	case "tile":
+		gap := max(-20, min(60, r.Strategy.Gap))
+		wrapMode := "anchor"
+		if r.Strategy.WrapMode == "screenLeft" {
+			wrapMode = "screenLeft"
+		}
+		s.Gap = gap
+		s.WrapMode = wrapMode
+		if a.Type == "monitorArea" {
+			if r.Strategy.TileWidth > 0 {
+				s.TileWidth = max(200, min(3840, r.Strategy.TileWidth))
+			}
+			if r.Strategy.TileHeight > 0 {
+				s.TileHeight = max(150, min(2160, r.Strategy.TileHeight))
+			}
+		}
+	case "cascade":
+		ox := r.Strategy.OffsetX
+		if ox <= 0 {
+			ox = 28
+		}
+		ox = max(8, min(120, ox))
+		oy := r.Strategy.OffsetY
+		if oy <= 0 {
+			oy = 28
+		}
+		oy = max(8, min(120, oy))
+		s.OffsetX = ox
+		s.OffsetY = oy
+	case "stack":
+		// No extra strategy fields
+	}
+
+	return ZoneRule{
 		Name:     name,
 		Anchor:   a,
 		Strategy: s,
 	}
 }
 
-func NormalizeHubSettings(in HubSettings) HubSettings {
-	g := in.Global
+func absInt(v int) int {
+	if v < 0 {
+		return -v
+	}
+	return v
+}
 
-	zones := make([]LayoutZone, 0, len(in.Zones))
-	seen := make(map[string]struct{}, len(in.Zones))
-	for i, z := range in.Zones {
-		nz := NormalizeZone(z, i)
-		if _, dup := seen[nz.ID]; dup {
-			continue
+// ZoneRulesEquivalent determines whether two ZoneRules represent the same duck-typed zone.
+func ZoneRulesEquivalent(a, b ZoneRule) bool {
+	na := NormalizeZoneRule(a)
+	nb := NormalizeZoneRule(b)
+
+	if na.Name != "" && nb.Name != "" && na.Name != nb.Name {
+		return false
+	}
+	if na.Anchor.Type != nb.Anchor.Type {
+		return false
+	}
+	switch na.Anchor.Type {
+	case "monitorArea":
+		if na.Anchor.DisplayIndex != nb.Anchor.DisplayIndex {
+			return false
 		}
-		seen[nz.ID] = struct{}{}
-		zones = append(zones, nz)
-	}
-	if len(zones) == 0 {
-		zones = DefaultHubSettings().Zones
+		if na.Strategy.Type != "freeform" && na.Anchor.AreaPreset != nb.Anchor.AreaPreset {
+			return false
+		}
+	case "fixedRect":
+		ra, rb := na.Anchor.FixedRect, nb.Anchor.FixedRect
+		if absInt(ra.Left-rb.Left) > ZoneEquivTolPx ||
+			absInt(ra.Top-rb.Top) > ZoneEquivTolPx ||
+			absInt(ra.Width-rb.Width) > ZoneEquivTolPx ||
+			absInt(ra.Height-rb.Height) > ZoneEquivTolPx {
+			return false
+		}
 	}
 
+	if na.Strategy.Type != nb.Strategy.Type {
+		return false
+	}
+	switch na.Strategy.Type {
+	case "grid":
+		return na.Strategy.Cols == nb.Strategy.Cols &&
+			na.Strategy.Rows == nb.Strategy.Rows &&
+			na.Strategy.Gap == nb.Strategy.Gap
+	case "tile":
+		if na.Strategy.Gap != nb.Strategy.Gap || na.Strategy.WrapMode != nb.Strategy.WrapMode {
+			return false
+		}
+		if na.Anchor.Type == "monitorArea" {
+			if absInt(na.Strategy.TileWidth-nb.Strategy.TileWidth) > ZoneEquivTolPx ||
+				absInt(na.Strategy.TileHeight-nb.Strategy.TileHeight) > ZoneEquivTolPx {
+				return false
+			}
+		}
+		return true
+	case "cascade":
+		return na.Strategy.OffsetX == nb.Strategy.OffsetX && na.Strategy.OffsetY == nb.Strategy.OffsetY
+	case "stack", "freeform":
+		return true
+	}
+	return false
+}
+
+// CanonicalZoneRuleString returns a deterministic canonical serialization string for a normalized ZoneRule.
+func CanonicalZoneRuleString(r ZoneRule) string {
+	nr := NormalizeZoneRule(r)
+	return fmt.Sprintf(
+		"n=%q|a=%s:%d:%s:%d,%d,%d,%d|s=%s:%d:%d:%d:%s:%d,%d:%d,%d",
+		nr.Name,
+		nr.Anchor.Type,
+		nr.Anchor.DisplayIndex,
+		nr.Anchor.AreaPreset,
+		nr.Anchor.FixedRect.Left,
+		nr.Anchor.FixedRect.Top,
+		nr.Anchor.FixedRect.Width,
+		nr.Anchor.FixedRect.Height,
+		nr.Strategy.Type,
+		nr.Strategy.Cols,
+		nr.Strategy.Rows,
+		nr.Strategy.Gap,
+		nr.Strategy.WrapMode,
+		nr.Strategy.TileWidth,
+		nr.Strategy.TileHeight,
+		nr.Strategy.OffsetX,
+		nr.Strategy.OffsetY,
+	)
+}
+
+func cmpInt(a, b int) int {
+	if a < b {
+		return -1
+	}
+	if a > b {
+		return 1
+	}
+	return 0
+}
+
+// CompareZoneRules establishes a strict total deterministic ordering over normalized ZoneRules.
+func CompareZoneRules(a, b ZoneRule) int {
+	na := NormalizeZoneRule(a)
+	nb := NormalizeZoneRule(b)
+
+	if c := strings.Compare(na.Anchor.Type, nb.Anchor.Type); c != 0 {
+		return c
+	}
+	if c := cmpInt(na.Anchor.DisplayIndex, nb.Anchor.DisplayIndex); c != 0 {
+		return c
+	}
+	if c := strings.Compare(na.Anchor.AreaPreset, nb.Anchor.AreaPreset); c != 0 {
+		return c
+	}
+	if c := cmpInt(na.Anchor.FixedRect.Top, nb.Anchor.FixedRect.Top); c != 0 {
+		return c
+	}
+	if c := cmpInt(na.Anchor.FixedRect.Left, nb.Anchor.FixedRect.Left); c != 0 {
+		return c
+	}
+	if c := cmpInt(na.Anchor.FixedRect.Width, nb.Anchor.FixedRect.Width); c != 0 {
+		return c
+	}
+	if c := cmpInt(na.Anchor.FixedRect.Height, nb.Anchor.FixedRect.Height); c != 0 {
+		return c
+	}
+	if c := strings.Compare(na.Strategy.Type, nb.Strategy.Type); c != 0 {
+		return c
+	}
+	if c := cmpInt(na.Strategy.Cols, nb.Strategy.Cols); c != 0 {
+		return c
+	}
+	if c := cmpInt(na.Strategy.Rows, nb.Strategy.Rows); c != 0 {
+		return c
+	}
+	if c := cmpInt(na.Strategy.Gap, nb.Strategy.Gap); c != 0 {
+		return c
+	}
+	if c := strings.Compare(na.Strategy.WrapMode, nb.Strategy.WrapMode); c != 0 {
+		return c
+	}
+	if c := cmpInt(na.Strategy.TileWidth, nb.Strategy.TileWidth); c != 0 {
+		return c
+	}
+	if c := cmpInt(na.Strategy.TileHeight, nb.Strategy.TileHeight); c != 0 {
+		return c
+	}
+	if c := cmpInt(na.Strategy.OffsetX, nb.Strategy.OffsetX); c != 0 {
+		return c
+	}
+	if c := cmpInt(na.Strategy.OffsetY, nb.Strategy.OffsetY); c != 0 {
+		return c
+	}
+	return strings.Compare(na.Name, nb.Name)
+}
+
+// DeriveZoneKey generates the runtime zoneKey ("dz-<16 hex>") from the canonical representative rule.
+func DeriveZoneKey(r ZoneRule) string {
+	sum := sha256.Sum256([]byte(CanonicalZoneRuleString(r)))
+	return "dz-" + hex.EncodeToString(sum[:8])
+}
+
+// DefaultDisplayNameForRule returns explicit Name if set, or a readable Chinese label for unnamed zones.
+func DefaultDisplayNameForRule(r ZoneRule) string {
+	nr := NormalizeZoneRule(r)
+	if nr.Name != "" {
+		return nr.Name
+	}
+
+	var prefix string
+	switch nr.Anchor.Type {
+	case "monitorArea":
+		area := ""
+		switch nr.Anchor.AreaPreset {
+		case "leftHalf":
+			area = "左半"
+		case "rightHalf":
+			area = "右半"
+		}
+		prefix = fmt.Sprintf("屏%d%s", nr.Anchor.DisplayIndex+1, area)
+	case "fixedRect":
+		prefix = "固定"
+	case "followActive":
+		prefix = "跟随活跃窗"
+	}
+
+	var strat string
+	switch nr.Strategy.Type {
+	case "grid":
+		strat = fmt.Sprintf("网格 %d×%d", nr.Strategy.Cols, nr.Strategy.Rows)
+	case "tile":
+		if nr.Anchor.Type == "fixedRect" {
+			strat = "平铺"
+		} else {
+			strat = "接龙平铺"
+		}
+	case "cascade":
+		strat = "阶梯叠放"
+	case "stack":
+		strat = "同位叠放"
+	case "freeform":
+		strat = "自由坐标"
+	}
+
+	if prefix == "固定" && strat == "平铺" {
+		return fmt.Sprintf("固定平铺 (%d,%d)", nr.Anchor.FixedRect.Left, nr.Anchor.FixedRect.Top)
+	}
+	if prefix == "固定" {
+		return fmt.Sprintf("固定%s", strat)
+	}
+	return fmt.Sprintf("%s %s", prefix, strat)
+}
+
+func NormalizeZone(z LayoutZone, fallbackIdx int) LayoutZone {
+	id := strings.TrimSpace(z.ID)
+	if id == "" {
+		id = fmt.Sprintf("draft-%d", fallbackIdx+1)
+	}
+	nr := NormalizeZoneRule(z.Rule())
+	return LayoutZone{
+		ID:          id,
+		Name:        nr.Name,
+		DisplayName: DefaultDisplayNameForRule(nr),
+		Anchor:      nr.Anchor,
+		Strategy:    nr.Strategy,
+	}
+}
+
+func NormalizeHubSettings(in HubSettings) HubSettings {
 	return HubSettings{
-		Version: 2,
-		Global:  g,
-		Zones:   zones,
+		Version: 3,
+		Global:  in.Global,
 	}
 }
 

@@ -57,7 +57,7 @@ func TestRelayWebSocketHelloCommandAckAndBye(t *testing.T) {
 		Type:        "hello",
 		ProfileUID:  "prof-live",
 		Workspace:   &wsDef,
-		HubMeta:     &model.HubMeta{Alias: "客服主号", Placements: map[string]model.CarrierPlacement{"ind-s1": {ZoneID: "zone-1", ZoneOrder: 0}}},
+		HubMeta:     &model.HubMeta{Alias: "客服主号", Placements: map[string]model.CarrierPlacement{"ind-s1": {ZoneOrder: 0}}},
 		WindowCount: 2,
 		Displays: []model.DisplayInfo{
 			{ID: 1, Label: "Primary", Primary: true, Bounds: model.Rect{Left: 0, Top: 0, Width: 2560, Height: 1440}, WorkArea: model.Rect{Left: 0, Top: 0, Width: 2560, Height: 1400}},

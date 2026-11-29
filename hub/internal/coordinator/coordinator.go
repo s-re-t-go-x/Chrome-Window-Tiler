@@ -11,7 +11,13 @@ import (
 	"chrome-window-tiler-hub/internal/model"
 )
 
-const cascadeStepPx = 28
+const (
+	cascadeStepPx    = 28
+	zoneEquivTolPx   = model.ZoneEquivTolPx // 8
+	sizeClusterTolPx = 12
+	rowGroupTolPx    = 16
+	inferMatchTolPx  = 16
+)
 
 var DefaultWorkArea = model.Rect{Left: 0, Top: 0, Width: 1920, Height: 1040}
 
@@ -24,6 +30,7 @@ type PlanResult struct {
 	ZoneProjections       []model.ZoneProjection
 	UnassignedUnits       []model.WindowUnit
 	RectsByProfile        map[string]map[string]model.Rect // [profileUid][carrierKey] -> Rect
+	PlannedRectByUnit     map[string]model.Rect            // [unitID] -> current planned Rect
 	ZOrderByZone          map[string][]ZOrderTarget        // back-to-front focus list for cascade/stack
 	PreviewTilesByDisplay map[string][]model.PreviewTile
 	TotalAligned          int
@@ -130,46 +137,86 @@ func resolveFollowAnchor(profiles []model.LiveProfile) *model.Rect {
 	return &cp
 }
 
-func ProjectWindowUnits(settings model.HubSettings, profiles []model.LiveProfile) ([]model.ZoneProjection, []model.WindowUnit) {
-	validZones := make(map[string]bool, len(settings.Zones))
-	buckets := make(map[string][]model.WindowUnit, len(settings.Zones))
-	for _, z := range settings.Zones {
-		validZones[z.ID] = true
-		buckets[z.ID] = []model.WindowUnit{}
+type unitCandidate struct {
+	unit model.WindowUnit
+	rule model.ZoneRule
+}
+
+type zoneBucket struct {
+	rep        model.ZoneRule
+	units      []model.WindowUnit
+	dispIdx    int
+	visualTop  int
+	visualLeft int
+}
+
+func cloneRectPtr(r *model.Rect) *model.Rect {
+	if r == nil {
+		return nil
 	}
-	firstZoneID := ""
-	if len(settings.Zones) > 0 {
-		firstZoneID = settings.Zones[0].ID
+	cp := *r
+	return &cp
+}
+
+func anchorVisualPos(rule model.ZoneRule, displays []model.DisplayInfo) (dispIdx, top, left int) {
+	switch rule.Anchor.Type {
+	case "fixedRect":
+		dispIdx, _ = FindDisplayForBounds(rule.Anchor.FixedRect, displays)
+		return dispIdx, rule.Anchor.FixedRect.Top, rule.Anchor.FixedRect.Left
+	case "followActive":
+		dispIdx, wa := ResolveDisplayByIndex(displays, 0)
+		return dispIdx, wa.Top, wa.Left
+	default: // "monitorArea"
+		dispIdx, wa := ResolveDisplayByIndex(displays, rule.Anchor.DisplayIndex)
+		area := sliceMonitorArea(wa, rule.Anchor.AreaPreset)
+		return dispIdx, area.Top, area.Left
+	}
+}
+
+func inheritRuleForProfile(p model.LiveProfile, preset model.Preset) model.ZoneRule {
+	if preset.AnchorMode == "lockedBounds" && model.IsValidBounds(preset.LockedAnchorBounds) {
+		return model.NormalizeZoneRule(model.ZoneRule{
+			Name: "",
+			Anchor: model.ZoneAnchor{
+				Type:      "fixedRect",
+				FixedRect: *preset.LockedAnchorBounds,
+			},
+			Strategy: model.ZoneStrategy{
+				Type:     "tile",
+				Gap:      p.Workspace.Options.Gap,
+				WrapMode: p.Workspace.Options.WrapMode,
+			},
+		})
+	}
+	return model.DefaultDraftZoneRule()
+}
+
+func ProjectWindowUnits(profiles []model.LiveProfile, draftZones []model.LayoutZone, displays []model.DisplayInfo) ([]model.ZoneProjection, []model.WindowUnit) {
+	if len(displays) == 0 {
+		displays = []model.DisplayInfo{{
+			ID:       0,
+			Label:    "主显示器",
+			Bounds:   model.Rect{Left: 0, Top: 0, Width: 1920, Height: 1080},
+			WorkArea: DefaultWorkArea,
+			Primary:  true,
+		}}
 	}
 
-	sortedProfiles := make([]model.LiveProfile, len(profiles))
-	copy(sortedProfiles, profiles)
-	sort.SliceStable(sortedProfiles, func(i, j int) bool {
-		if sortedProfiles[i].ConnectedAt != sortedProfiles[j].ConnectedAt {
-			return sortedProfiles[i].ConnectedAt < sortedProfiles[j].ConnectedAt
-		}
-		return sortedProfiles[i].UID < sortedProfiles[j].UID
-	})
-
+	candidates := make([]unitCandidate, 0)
 	unassigned := make([]model.WindowUnit, 0)
-	liveTabSetByProfile := make(map[string]map[int]bool, len(sortedProfiles))
-	for _, p := range sortedProfiles {
-		tabSet := make(map[int]bool, len(p.LiveTabIDs))
-		for _, id := range p.LiveTabIDs {
-			tabSet[id] = true
-		}
-		liveTabSetByProfile[p.UID] = tabSet
-	}
 
-	for _, p := range sortedProfiles {
+	for _, p := range profiles {
 		if p.Paused {
 			continue
 		}
 		preset := model.ActivePreset(p.Workspace)
-		tabSet := liveTabSetByProfile[p.UID]
+		tabSet := make(map[int]bool, len(p.LiveTabIDs))
+		for _, id := range p.LiveTabIDs {
+			tabSet[id] = true
+		}
 		placements := p.HubMeta.Placements
 
-		appendUnit := func(carrierKey, kind, title, sub string, slots []model.Slot, selected bool) {
+		collectUnit := func(carrierKey, kind, title, sub string, slots []model.Slot, selected bool) {
 			bound := false
 			firstTabID := 0
 			for _, s := range slots {
@@ -196,34 +243,33 @@ func ProjectWindowUnits(settings model.HubSettings, profiles []model.LiveProfile
 				Selected:     selected,
 			}
 
+			pl, hasPl := placements[carrierKey]
+			if hasPl && pl.FreeformRect != nil && model.IsValidBounds(pl.FreeformRect) {
+				unit.FreeformRect = cloneRectPtr(pl.FreeformRect)
+			}
+
 			if !selected {
 				unit.ZoneID = "none"
 				unassigned = append(unassigned, unit)
 				return
 			}
 
-			targetZoneID := firstZoneID
+			var rule model.ZoneRule
 			order := 100000
-			if pl, ok := placements[carrierKey]; ok {
-				if pl.ZoneID == "none" {
-					unit.ZoneID = "none"
-					unit.Selected = false
-					unassigned = append(unassigned, unit)
-					return
-				}
-				if validZones[pl.ZoneID] {
-					targetZoneID = pl.ZoneID
-					order = pl.ZoneOrder
-				}
-			}
-			unit.ZoneID = targetZoneID
-			unit.ZoneOrder = order
-			if targetZoneID != "" {
-				buckets[targetZoneID] = append(buckets[targetZoneID], unit)
+			if hasPl && pl.Zone != nil {
+				rule = model.NormalizeZoneRule(*pl.Zone)
+				order = pl.ZoneOrder
 			} else {
-				unit.ZoneID = "none"
-				unassigned = append(unassigned, unit)
+				rule = inheritRuleForProfile(p, preset)
 			}
+			if rule.Strategy.Type != "freeform" {
+				unit.FreeformRect = nil
+			}
+			unit.ZoneOrder = order
+			candidates = append(candidates, unitCandidate{
+				unit: unit,
+				rule: rule,
+			})
 		}
 
 		for idx, slot := range preset.IndependentSlots {
@@ -238,7 +284,7 @@ func ProjectWindowUnits(settings model.HubSettings, profiles []model.LiveProfile
 			if sub == "" {
 				sub = "空白页"
 			}
-			appendUnit("ind-"+slot.ID, "independent", title, sub, []model.Slot{slot}, slot.IsSelected())
+			collectUnit("ind-"+slot.ID, "independent", title, sub, []model.Slot{slot}, slot.IsSelected())
 		}
 
 		for _, g := range preset.Groups {
@@ -256,24 +302,119 @@ func ProjectWindowUnits(settings model.HubSettings, profiles []model.LiveProfile
 				}
 			}
 			sub := strings.Join(names, " · ")
-			appendUnit("grp-"+g.ID, "group", title, sub, g.Slots, g.Selected)
+			collectUnit("grp-"+g.ID, "group", title, sub, g.Slots, g.Selected)
 		}
 	}
 
-	projections := make([]model.ZoneProjection, 0, len(settings.Zones))
-	for _, z := range settings.Zones {
-		list := buckets[z.ID]
-		sort.SliceStable(list, func(i, j int) bool {
-			if list[i].ZoneOrder != list[j].ZoneOrder {
-				return list[i].ZoneOrder < list[j].ZoneOrder
+	// Deterministic pre-bucketing sort (independent of ConnectedAt or map iteration order)
+	sort.SliceStable(candidates, func(i, j int) bool {
+		if c := model.CompareZoneRules(candidates[i].rule, candidates[j].rule); c != 0 {
+			return c < 0
+		}
+		if candidates[i].unit.ProfileUID != candidates[j].unit.ProfileUID {
+			return candidates[i].unit.ProfileUID < candidates[j].unit.ProfileUID
+		}
+		return candidates[i].unit.CarrierKey < candidates[j].unit.CarrierKey
+	})
+
+	buckets := make([]zoneBucket, 0)
+	for _, cand := range candidates {
+		matched := -1
+		for bIdx := range buckets {
+			if model.ZoneRulesEquivalent(buckets[bIdx].rep, cand.rule) {
+				matched = bIdx
+				break
 			}
-			return list[i].ID < list[j].ID
+		}
+		if matched >= 0 {
+			buckets[matched].units = append(buckets[matched].units, cand.unit)
+			if buckets[matched].rep.Name == "" && cand.rule.Name != "" {
+				buckets[matched].rep.Name = cand.rule.Name
+			}
+		} else {
+			buckets = append(buckets, zoneBucket{
+				rep:   cand.rule,
+				units: []model.WindowUnit{cand.unit},
+			})
+		}
+	}
+
+	for i := range buckets {
+		buckets[i].dispIdx, buckets[i].visualTop, buckets[i].visualLeft = anchorVisualPos(buckets[i].rep, displays)
+	}
+
+	// Deterministic bucket sort (strict total order without depending on zoneKey)
+	sort.SliceStable(buckets, func(i, j int) bool {
+		if buckets[i].dispIdx != buckets[j].dispIdx {
+			return buckets[i].dispIdx < buckets[j].dispIdx
+		}
+		if buckets[i].visualTop != buckets[j].visualTop {
+			return buckets[i].visualTop < buckets[j].visualTop
+		}
+		if buckets[i].visualLeft != buckets[j].visualLeft {
+			return buckets[i].visualLeft < buckets[j].visualLeft
+		}
+		if buckets[i].rep.Name != buckets[j].rep.Name {
+			return buckets[i].rep.Name < buckets[j].rep.Name
+		}
+		return model.CanonicalZoneRuleString(buckets[i].rep) < model.CanonicalZoneRuleString(buckets[j].rep)
+	})
+
+	usedKeys := make(map[string]int, len(buckets))
+	projections := make([]model.ZoneProjection, 0, len(buckets)+len(draftZones))
+	for _, b := range buckets {
+		baseKey := model.DeriveZoneKey(b.rep)
+		usedKeys[baseKey]++
+		zoneKey := baseKey
+		if usedKeys[baseKey] > 1 {
+			zoneKey = fmt.Sprintf("%s-%d", baseKey, usedKeys[baseKey])
+		}
+
+		sort.SliceStable(b.units, func(i, j int) bool {
+			if b.units[i].ZoneOrder != b.units[j].ZoneOrder {
+				return b.units[i].ZoneOrder < b.units[j].ZoneOrder
+			}
+			if b.units[i].ProfileUID != b.units[j].ProfileUID {
+				return b.units[i].ProfileUID < b.units[j].ProfileUID
+			}
+			return b.units[i].CarrierKey < b.units[j].CarrierKey
 		})
+		for idx := range b.units {
+			b.units[idx].ZoneID = zoneKey
+		}
+
 		projections = append(projections, model.ZoneProjection{
-			Zone:  z,
-			Units: list,
+			Zone: model.LayoutZone{
+				ID:          zoneKey,
+				Name:        b.rep.Name,
+				DisplayName: model.DefaultDisplayNameForRule(b.rep),
+				Anchor:      b.rep.Anchor,
+				Strategy:    b.rep.Strategy,
+			},
+			Units: b.units,
 		})
 	}
+
+	for _, dz := range draftZones {
+		nr := model.NormalizeZoneRule(dz.Rule())
+		projections = append(projections, model.ZoneProjection{
+			Zone: model.LayoutZone{
+				ID:          dz.ID,
+				Name:        nr.Name,
+				DisplayName: model.DefaultDisplayNameForRule(nr),
+				Anchor:      nr.Anchor,
+				Strategy:    nr.Strategy,
+			},
+			Units: []model.WindowUnit{},
+		})
+	}
+
+	sort.SliceStable(unassigned, func(i, j int) bool {
+		if unassigned[i].ProfileUID != unassigned[j].ProfileUID {
+			return unassigned[i].ProfileUID < unassigned[j].ProfileUID
+		}
+		return unassigned[i].CarrierKey < unassigned[j].CarrierKey
+	})
 
 	return projections, unassigned
 }
@@ -515,6 +656,165 @@ func ComputeStackPositions(startRect model.Rect, count int) []model.Rect {
 	return out
 }
 
+// ComputeGridPositionsForUnits assigns grid cells honoring fixed-cell ZoneOrder in [0, cols*rows).
+func ComputeGridPositionsForUnits(bounds model.Rect, cols, rows int, units []model.WindowUnit, gap int, winBorderComp bool) []model.Rect {
+	count := len(units)
+	if count <= 0 {
+		return nil
+	}
+	if cols < 1 {
+		cols = 1
+	}
+	if rows < 1 {
+		rows = 1
+	}
+	capacity := cols * rows
+	cells := ComputeGridPositions(bounds, cols, rows, capacity, gap, winBorderComp)
+
+	assigned := make([]int, count)
+	for i := range assigned {
+		assigned[i] = -1
+	}
+	occupied := make([]bool, capacity)
+
+	for i, u := range units {
+		if u.ZoneOrder >= 0 && u.ZoneOrder < capacity && !occupied[u.ZoneOrder] {
+			assigned[i] = u.ZoneOrder
+			occupied[u.ZoneOrder] = true
+		}
+	}
+
+	nextFree := 0
+	overflowCount := 0
+	for i := range units {
+		if assigned[i] >= 0 {
+			continue
+		}
+		for nextFree < capacity && occupied[nextFree] {
+			nextFree++
+		}
+		if nextFree < capacity {
+			assigned[i] = nextFree
+			occupied[nextFree] = true
+			nextFree++
+		} else {
+			assigned[i] = capacity + overflowCount
+			overflowCount++
+		}
+	}
+
+	var allRects []model.Rect
+	if overflowCount > 0 {
+		allRects = ComputeGridPositions(bounds, cols, rows, capacity+overflowCount, gap, winBorderComp)
+	} else {
+		allRects = cells
+	}
+
+	results := make([]model.Rect, count)
+	for i, slotIdx := range assigned {
+		results[i] = allRects[slotIdx]
+	}
+	return results
+}
+
+func clampInt(val, lo, hi int) int {
+	if val < lo {
+		return lo
+	}
+	if val > hi {
+		return hi
+	}
+	return val
+}
+
+func clampRectToWorkArea(absRect, workArea model.Rect, winBorderComp bool) model.Rect {
+	edgeTolX, edgeTolY, compX, compY := 0, 0, 0, 0
+	if winBorderComp {
+		edgeTolX, edgeTolY, compX, compY = 7, 7, 14, 7
+	}
+	waW := max(200, workArea.Width)
+	waH := max(150, workArea.Height)
+	w := min(max(200, absRect.Width), waW+compX)
+	h := min(max(150, absRect.Height), waH+compY)
+	minL := workArea.Left - edgeTolX
+	maxL := max(minL, workArea.Left+waW+edgeTolX-w)
+	minT := workArea.Top
+	maxT := max(minT, workArea.Top+waH+edgeTolY-h)
+	return model.Rect{
+		Left:       clampInt(absRect.Left, minL, maxL),
+		Top:        clampInt(absRect.Top, minT, maxT),
+		Width:      w,
+		Height:     h,
+		Overflowed: absRect.Overflowed,
+	}
+}
+
+// SnapshotFreeformRect converts an absolute planned Rect to a relative FreeformRect against targetWorkArea.
+func SnapshotFreeformRect(absRect, targetWorkArea model.Rect, winBorderComp bool) model.Rect {
+	clamped := clampRectToWorkArea(absRect, targetWorkArea, winBorderComp)
+	return model.Rect{
+		Left:   clamped.Left - targetWorkArea.Left,
+		Top:    clamped.Top - targetWorkArea.Top,
+		Width:  clamped.Width,
+		Height: clamped.Height,
+	}
+}
+
+// ComputeFreeformPositions restores per-window FreeformRect offsets without adding winBorderComp shifts,
+// clamping safely against target workArea and cascading nil-FreeformRect windows.
+func ComputeFreeformPositions(workArea model.Rect, units []model.WindowUnit, winBorderComp bool) []model.Rect {
+	if len(units) == 0 {
+		return nil
+	}
+	results := make([]model.Rect, len(units))
+	var lastValid *model.Rect
+	nilIndices := make([]int, 0)
+
+	for i, u := range units {
+		if u.FreeformRect == nil {
+			nilIndices = append(nilIndices, i)
+			continue
+		}
+		r := *u.FreeformRect
+		rawAbs := model.Rect{
+			Left:   workArea.Left + r.Left,
+			Top:    workArea.Top + r.Top,
+			Width:  max(200, r.Width),
+			Height: max(150, r.Height),
+		}
+		clamped := clampRectToWorkArea(rawAbs, workArea, winBorderComp)
+		clamped.Overflowed = false
+		results[i] = clamped
+		cp := clamped
+		lastValid = &cp
+	}
+
+	if len(nilIndices) > 0 {
+		var base model.Rect
+		var startOffset int
+		if lastValid != nil {
+			base = *lastValid
+			startOffset = 1
+		} else {
+			base = model.Rect{
+				Left:   workArea.Left,
+				Top:    workArea.Top,
+				Width:  min(640, max(200, workArea.Width)),
+				Height: min(520, max(150, workArea.Height)),
+			}
+			startOffset = 0
+		}
+		cascaded := ComputeCascadePositions(base, len(nilIndices)+startOffset, workArea, cascadeStepPx, cascadeStepPx, winBorderComp)
+		for k, idx := range nilIndices {
+			r := cascaded[k+startOffset]
+			r.Overflowed = true
+			results[idx] = r
+		}
+	}
+
+	return results
+}
+
 func sliceMonitorArea(wa model.Rect, preset string) model.Rect {
 	switch preset {
 	case "leftHalf":
@@ -529,8 +829,17 @@ func sliceMonitorArea(wa model.Rect, preset string) model.Rect {
 	}
 }
 
-// ResolveZoneRects combines orthogonal ZoneAnchor × ZoneStrategy to compute window rects.
-func ResolveZoneRects(zone model.LayoutZone, count int, displays []model.DisplayInfo, winBorderComp bool, followAnchor *model.Rect) (rects []model.Rect, displayIdx int, workArea model.Rect) {
+// ResolveZoneRects combines orthogonal ZoneAnchor × ZoneStrategy (plus per-unit FreeformRect / ZoneOrder) to compute window rects.
+func ResolveZoneRects(zone model.LayoutZone, units []model.WindowUnit, displays []model.DisplayInfo, winBorderComp bool, followAnchor *model.Rect) (rects []model.Rect, displayIdx int, workArea model.Rect) {
+	count := len(units)
+	if zone.Strategy.Type == "freeform" {
+		displayIdx, workArea = ResolveDisplayByIndex(displays, zone.Anchor.DisplayIndex)
+		if count <= 0 {
+			return nil, displayIdx, workArea
+		}
+		return ComputeFreeformPositions(workArea, units, winBorderComp), displayIdx, workArea
+	}
+
 	compX, compY := 0, 0
 	edgeTolX := 0
 	if winBorderComp {
@@ -615,8 +924,6 @@ func ResolveZoneRects(zone model.LayoutZone, count int, displays []model.Display
 	case "grid":
 		gridContainer := areaBounds
 		if zone.Anchor.Type != "monitorArea" {
-			// When grid is paired with fixedRect or followActive, slice inside workArea starting from startRect?
-			// Actually slicing the monitor workArea or anchor area is cleaner: use startRect if >= 400x300, else workArea.
 			if startRect.Width >= 400 && startRect.Height >= 300 {
 				gridContainer = model.Rect{
 					Left:   startRect.Left + edgeTolX,
@@ -626,7 +933,7 @@ func ResolveZoneRects(zone model.LayoutZone, count int, displays []model.Display
 				}
 			}
 		}
-		rects = ComputeGridPositions(gridContainer, zone.Strategy.Cols, zone.Strategy.Rows, count, zone.Strategy.Gap, winBorderComp)
+		rects = ComputeGridPositionsForUnits(gridContainer, zone.Strategy.Cols, zone.Strategy.Rows, units, zone.Strategy.Gap, winBorderComp)
 	case "cascade":
 		rects = ComputeCascadePositions(startRect, count, areaBounds, zone.Strategy.OffsetX, zone.Strategy.OffsetY, winBorderComp)
 	case "stack":
@@ -638,7 +945,7 @@ func ResolveZoneRects(zone model.LayoutZone, count int, displays []model.Display
 	return rects, displayIdx, workArea
 }
 
-func PlanZones(settings model.HubSettings, profiles []model.LiveProfile, displays []model.DisplayInfo, onlyZoneID string) PlanResult {
+func PlanZones(settings model.HubSettings, profiles []model.LiveProfile, draftZones []model.LayoutZone, displays []model.DisplayInfo, onlyZoneID string) PlanResult {
 	if len(displays) == 0 {
 		displays = []model.DisplayInfo{{
 			ID:       0,
@@ -649,10 +956,11 @@ func PlanZones(settings model.HubSettings, profiles []model.LiveProfile, display
 		}}
 	}
 
-	projections, unassigned := ProjectWindowUnits(settings, profiles)
+	projections, unassigned := ProjectWindowUnits(profiles, draftZones, displays)
 	followAnchor := resolveFollowAnchor(profiles)
 
 	rectsByProfile := make(map[string]map[string]model.Rect)
+	plannedByUnit := make(map[string]model.Rect)
 	zOrderByZone := make(map[string][]ZOrderTarget)
 	previewByDisplay := make(map[string][]model.PreviewTile, len(displays))
 	for idx := range displays {
@@ -664,10 +972,11 @@ func PlanZones(settings model.HubSettings, profiles []model.LiveProfile, display
 
 	for i := range projections {
 		proj := &projections[i]
-		rects, dispIdx, wa := ResolveZoneRects(proj.Zone, len(proj.Units), displays, settings.Global.WinBorderComp, followAnchor)
+		rects, dispIdx, wa := ResolveZoneRects(proj.Zone, proj.Units, displays, settings.Global.WinBorderComp, followAnchor)
 		proj.DisplayIndex = dispIdx
 		proj.WorkArea = wa
 
+		zoneName := proj.Zone.EffectiveName()
 		zoneOverflow := 0
 		dispKey := strconv.Itoa(dispIdx)
 		for uIdx, unit := range proj.Units {
@@ -675,16 +984,17 @@ func PlanZones(settings model.HubSettings, profiles []model.LiveProfile, display
 				break
 			}
 			r := rects[uIdx]
+			plannedByUnit[unit.ID] = r
 			if r.Overflowed {
 				zoneOverflow++
 			}
 			previewByDisplay[dispKey] = append(previewByDisplay[dispKey], model.PreviewTile{
 				ZoneID:       proj.Zone.ID,
-				ZoneName:     proj.Zone.Name,
+				ZoneName:     zoneName,
 				ProfileUID:   unit.ProfileUID,
 				ProfileAlias: unit.ProfileAlias,
 				Color:        unit.ProfileColor,
-				Label:        fmt.Sprintf("[%s] %s · %s", proj.Zone.Name, unit.ProfileAlias, unit.Title),
+				Label:        fmt.Sprintf("[%s] %s · %s", zoneName, unit.ProfileAlias, unit.Title),
 				ShortLabel:   fmt.Sprintf("%s·%s", truncateRunes(unit.ProfileAlias, 4), truncateRunes(unit.Title, 5)),
 				Rect:         r,
 				Overflowed:   r.Overflowed,
@@ -727,6 +1037,7 @@ func PlanZones(settings model.HubSettings, profiles []model.LiveProfile, display
 		ZoneProjections:       projections,
 		UnassignedUnits:       unassigned,
 		RectsByProfile:        rectsByProfile,
+		PlannedRectByUnit:     plannedByUnit,
 		ZOrderByZone:          zOrderByZone,
 		PreviewTilesByDisplay: previewByDisplay,
 		TotalAligned:          totalAligned,

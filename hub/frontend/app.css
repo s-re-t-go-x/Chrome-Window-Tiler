@@ -369,6 +369,12 @@ html, body {
 }
 
 .zone-actions { display: flex; align-items: center; gap: 5px; }
+.zone-merge-select { max-width: 120px; }
+.freeform-summary {
+  font-size: 12px;
+  color: var(--text-muted);
+  padding: 2px 0;
+}
 
 .zone-settings-panel {
   padding: 10px 12px;

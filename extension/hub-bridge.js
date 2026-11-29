@@ -10,6 +10,7 @@ import {
   validateAndNormalizeWorkspaceImport,
   runSerializedWindowOp
 } from './layout-engine.js';
+import { applyProfileStatePatch, buildDesktopBoundsSnapshot } from './hub-bridge-core.js';
 
 const HUB_BASE_URL = 'http://127.0.0.1:17890';
 const HUB_WS_URL = 'ws://127.0.0.1:17890/api/ext/ws';
@@ -308,19 +309,29 @@ async function handleHubCommand(msg, ws, gen) {
     const payload = msg.payload || {};
     switch (msg.commandType) {
       case 'SAVE_PROFILE_STATE': {
-        const updates = {};
-        if (payload.workspace !== undefined) {
-          updates[STORAGE_KEYS.WORKSPACE] = validateAndNormalizeWorkspaceImport(payload.workspace);
-        }
-        if (payload.hubMeta !== undefined) {
-          updates[STORAGE_KEYS.HUB_META] =
-            payload.hubMeta && typeof payload.hubMeta === 'object' ? payload.hubMeta : {};
-        }
+        const stored = await chrome.storage.local.get([STORAGE_KEYS.WORKSPACE, STORAGE_KEYS.HUB_META]);
+        const { updates } = applyProfileStatePatch({
+          currentWorkspace: stored?.[STORAGE_KEYS.WORKSPACE],
+          currentHubMeta: stored?.[STORAGE_KEYS.HUB_META],
+          payload
+        });
         if (Object.keys(updates).length > 0) {
           await chrome.storage.local.set(updates);
           await syncLocalSnapshotDigest();
         }
         data = { ok: true };
+        break;
+      }
+      case 'CAPTURE_DESKTOP_BOUNDS': {
+        const [stored, windows] = await Promise.all([
+          chrome.storage.local.get([STORAGE_KEYS.WORKSPACE, STORAGE_KEYS.BINDINGS]),
+          chrome.windows.getAll({ populate: true, windowTypes: ['normal'] })
+        ]);
+        data = buildDesktopBoundsSnapshot({
+          workspace: stored?.[STORAGE_KEYS.WORKSPACE] || createDefaultWorkspace(),
+          bindings: stored?.[STORAGE_KEYS.BINDINGS] || {},
+          windows
+        });
         break;
       }
       case 'SAVE_WORKSPACE': {

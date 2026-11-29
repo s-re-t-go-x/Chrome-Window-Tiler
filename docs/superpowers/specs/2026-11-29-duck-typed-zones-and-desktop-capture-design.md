@@ -105,7 +105,7 @@ type ZoneMutationResult struct {
 ```
 
 - **`FreeformRect` 绑定到窗口本身**：每个 `freeform` 窗口各自把自己的 `Rect{Left, Top, Width, Height}` 存放在自己的 `CarrierPlacement.FreeformRect` 中（同时在投影模型 `WindowUnit` 上携带 `FreeformRect *Rect` 供布局计算与预览使用）。其中 `Left`、`Top` 为**相对该区所属显示器工作区左上角 `(workArea.Left, workArea.Top)` 的偏移量**，`Width`、`Height` 为 Chrome 窗口原始像素尺寸（含 Windows 边框）。
-- **运行时 `LayoutZone`**：`HubStateView.ZoneProjections[i].Zone` 继续沿用 `LayoutZone` 供前端渲染与交互，但其 `ID` 为**运行时派生键**（基于规范化后的代表规则及区名计算出的稳定短键，如 `dz-<16位hex>`；内存草稿区使用 `draft-<seq>`），仅在 Hub 视图和当前会话 IPC 中使用，不写回磁盘或 `HUB_META`。会引发 `zoneKey` 变化的区级接口（`UpdateZoneRule`、`MergeZoneInto`）统一返回 `ZoneMutationResult`，供前端将规则面板锚定到新键。
+- **运行时 `LayoutZone`**：`HubStateView.ZoneProjections[i].Zone` 继续沿用 `LayoutZone` 供前端渲染与交互，但其 `ID` 为**运行时派生键**（基于规范化后的代表规则及区名计算出的稳定短键，如 `dz-<16位hex>`；内存草稿区使用 `draft-<seq>`），仅在 Hub 视图和当前会话 IPC 中使用，不写回磁盘或 `HUB_META`。同时 `LayoutZone` 新增只读视图字段 `DisplayName`（当 `Name == ""` 时填充自动生成展示名，前端展示用 `DisplayName || Name`，而规则面板输入框仍绑定真实 `Name`，避免打开面板修改其他参数时把自动展示名固化成显式区名）。会引发 `zoneKey` 变化的区级接口（`UpdateZoneRule`、`MergeZoneInto`）统一返回 `ZoneMutationResult`，供前端将规则面板锚定到新键。
 - **`HubSettings`（v3）**：仅包含 `Version`（`3`）与 `Global`。读取旧文件时忽略已废弃的 `Zones` 字段，保存时只写出 `Version: 3` 与 `Global`。
 
 ### 4.3 初始上线解析与单向继承（无旧版区迁移）
@@ -165,10 +165,11 @@ type ZoneMutationResult struct {
      - 命中第一个等价桶：加入该桶；若桶当前代表名称为空而新窗口名称非空，补全桶名称。
      - 未命中：新建一个桶，以该窗口的规则作为代表规则。
    - 同一批规则无论 Profile 按什么顺序重连，每次聚合结果 100% 确定一致。
-2. **未命名区的默认显示名**：若一个桶聚合完成后 `Name` 仍为空，由 Hub 在视图层生成可读展示名（例如 `屏1 固定平铺`、`屏1 网格 3×2`、`屏1 自由坐标`），不强行回写进扩展。
+2. **未命名区的默认显示名**：若一个桶聚合完成后 `Name` 仍为空，由 Hub 在视图层生成可读展示名填入 `LayoutZone.DisplayName`（例如 `屏1 固定平铺`、`屏1 网格 3×2`、`屏1 自由坐标`），`Name` 保持 `""` 不强行回写进扩展。
 3. **区排序与区内窗口排序**：
    - 桶间按：目标显示器 `DisplayIndex` 升序 → 锚点视觉坐标 `Top` 升序 → `Left` 升序 → `Name` 升序 → **代表规则规范序列化串字典序**（对于不同代表规则严格全序，无循环依赖）；内存草稿区排在末尾。
    - 桶内窗口按 **`ZoneOrder` 升序 → `ProfileUID` 升序 → `CarrierKey` 升序**（等价于 `Unit.ID` 升序）稳定排列；**严禁使用每次重连都会变化的 `ConnectedAt`**，确保“自动合区后的区内顺序”与“同一批窗口在任意重连顺序下的布局结果”100% 确定一致。
+   - **网格固定格位语义（`grid`）**：当 `Strategy.Type == "grid"` 时，执行排版与预览采用固定格位分配（`ComputeGridPositionsForUnits`）：若窗口的 `ZoneOrder` 落在 `[0, cols*rows)` 且对应格位尚未被占用，则直接固定落入第 `ZoneOrder` 格；冲突、重复或越界（如继承默认 `100000`）的窗口按有序列表依次填入剩余空格位；超出 `cols*rows` 容量的窗口按 `+28px` 阶梯溢出。由此保证部分号离线或未打开时，其余仍在线的号依然稳居自己捕获的网格格位（如第 2 行第 3–5 格），不会整体左移串格。`tile / cascade / stack` 则继续按排序后顺序依次排布。
 4. **运行时派生键 `zoneKey`（必须包含归一化后的 `Name`）**：
    - 将桶的代表规则（**含归一化后的 `Name`**、全部有效 `Anchor` 与 `Strategy` 字段）做确定性规范序列化，计算 **SHA-256 截断 64 位（16 位小写 hex）** 生成 `dz-<16位hex>`；
    - 先按第 3 条完成桶的全局确定性排序后，再依次分配 `zoneKey`（若极小概率发生哈希碰撞，按排序顺序追加 `-2` 等后缀消歧，排序本身不依赖 `zoneKey`，彻底避免循环定义）。

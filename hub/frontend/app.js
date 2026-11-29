@@ -12,6 +12,7 @@ const state = {
 
 const els = {
   onlineSummaryPill: document.getElementById('onlineSummaryPill'),
+  btnCaptureDesktop: document.getElementById('btnCaptureDesktop'),
   btnAddZone: document.getElementById('btnAddZone'),
   btnViewGrid: document.getElementById('btnViewGrid'),
   btnViewList: document.getElementById('btnViewList'),
@@ -269,6 +270,9 @@ function isSlotDirty(profile, slot) {
 function formatZoneRuleSummary(zone) {
   const a = zone.anchor;
   const s = zone.strategy;
+  if (s.type === 'freeform') {
+    return `屏${(a.displayIndex || 0) + 1} · 自由坐标`;
+  }
   let anchorText = '';
   if (a.type === 'monitorArea') {
     const areaMap = { full: '整屏', leftHalf: '左半屏', rightHalf: '右半屏' };
@@ -283,7 +287,8 @@ function formatZoneRuleSummary(zone) {
     grid: `网格 ${s.cols}×${s.rows}`,
     tile: '左对齐平铺',
     cascade: `阶梯叠放 +${s.offsetX}px`,
-    stack: '同位叠放'
+    stack: '同位叠放',
+    freeform: '自由坐标'
   };
   return `${anchorText} · ${stratMap[s.type] || s.type}`;
 }
@@ -455,22 +460,39 @@ function renderProfiles() {
   }
 }
 
-function buildZoneSettingsPanel(zone, displays) {
+function buildZoneSettingsPanel(zone, displays, unitCount = 0) {
   const panel = document.createElement('div');
   panel.className = 'zone-settings-panel';
 
   const draft = JSON.parse(JSON.stringify(zone));
   const saveDraft = async (rerenderAfter = false) => {
-    const view = await callHub('SaveZone', draft);
-    if (rerenderAfter) {
-      applyIncomingView(view, false);
-    } else {
-      state.view = view;
-      renderPreview();
-      const cardHeaderPill = document.querySelector(`[data-zone-pill="${zone.id}"]`);
-      if (cardHeaderPill) cardHeaderPill.textContent = formatZoneRuleSummary(draft);
-      const cardHeaderName = document.querySelector(`[data-zone-name="${zone.id}"]`);
-      if (cardHeaderName) cardHeaderName.textContent = draft.name;
+    try {
+      const res = await callHub('UpdateZoneRule', zone.id, {
+        name: draft.name,
+        anchor: draft.anchor,
+        strategy: draft.strategy
+      });
+      if (res?.activeZoneKey && state.expandedZoneId === zone.id) {
+        state.expandedZoneId = res.activeZoneKey;
+      }
+      const view = res?.state;
+      if (rerenderAfter) {
+        applyIncomingView(view, false);
+      } else if (view) {
+        state.view = view;
+        renderPreview();
+        const activeKey = res?.activeZoneKey || zone.id;
+        const cardHeaderPill = document.querySelector(`[data-zone-pill="${activeKey}"]`);
+        if (cardHeaderPill) cardHeaderPill.textContent = formatZoneRuleSummary(draft);
+        const cardHeaderName = document.querySelector(`[data-zone-name="${activeKey}"]`);
+        if (cardHeaderName) cardHeaderName.textContent = draft.name || zone.displayName || zone.name;
+      }
+    } catch (err) {
+      showToast(err?.message || String(err), true);
+      if (String(err?.message || err).includes('已变化')) {
+        state.expandedZoneId = null;
+      }
+      renderZones();
     }
   };
 
@@ -480,18 +502,19 @@ function buildZoneSettingsPanel(zone, displays) {
   // Zone Name
   const fName = document.createElement('label');
   fName.className = 'zone-field';
-  fName.innerHTML = '<span>排版区名称</span>';
+  fName.innerHTML = '<span>排版区名称（留空则自动命名）</span>';
   const nameIn = document.createElement('input');
   nameIn.type = 'text';
   nameIn.className = 'input-control';
-  nameIn.value = draft.name;
+  nameIn.value = draft.name || '';
+  nameIn.placeholder = zone.displayName || '自动命名';
   nameIn.addEventListener('change', () => {
-    draft.name = nameIn.value.trim() || draft.name;
+    draft.name = nameIn.value.trim();
     saveDraft(true);
   });
   fName.appendChild(nameIn);
 
-  // Anchor Type
+  // Anchor Type (hidden when strategy is freeform)
   const fAnchor = document.createElement('label');
   fAnchor.className = 'zone-field';
   fAnchor.innerHTML = '<span>空间基准 (Anchor)</span>';
@@ -508,8 +531,11 @@ function buildZoneSettingsPanel(zone, displays) {
     saveDraft(true);
   });
   fAnchor.appendChild(anchorSel);
+  if (draft.strategy.type === 'freeform') {
+    fAnchor.style.display = 'none';
+  }
 
-  // Strategy Type
+  // Strategy Type (freeform option is rendered ONLY if the zone is already freeform)
   const fStrat = document.createElement('label');
   fStrat.className = 'zone-field';
   fStrat.innerHTML = '<span>排列效果 (Strategy)</span>';
@@ -520,6 +546,7 @@ function buildZoneSettingsPanel(zone, displays) {
     <option value="tile">左对齐接龙平铺</option>
     <option value="cascade">阶梯叠放</option>
     <option value="stack">同位叠放</option>
+    ${zone.strategy.type === 'freeform' ? '<option value="freeform">自由坐标 (快照)</option>' : ''}
   `;
   stratSel.value = draft.strategy.type;
   stratSel.addEventListener('change', () => {
@@ -528,15 +555,18 @@ function buildZoneSettingsPanel(zone, displays) {
   });
   fStrat.appendChild(stratSel);
 
-  // Delete Zone
+  // Delete / Remove Zone
   const fDel = document.createElement('div');
   fDel.className = 'zone-field';
   fDel.innerHTML = '<span>操作</span>';
   const delBtn = document.createElement('button');
   delBtn.type = 'button';
   delBtn.className = 'btn btn-subtle btn-danger-hover';
-  delBtn.textContent = '删除此排版区';
-  delBtn.disabled = (state.view?.settings?.zones?.length || 1) <= 1;
+  const isDraft = zone.id.startsWith('draft-');
+  delBtn.textContent = isDraft ? '删除草稿区' : '移出此区窗口';
+  delBtn.title = isDraft
+    ? '移除未使用的草稿区'
+    : '将此区窗口移入「不参与排版」（会同步取消单扩展勾选，但保留原区规则与自由坐标）';
   delBtn.addEventListener('click', async () => {
     try {
       const view = await callHub('DeleteZone', zone.id);
@@ -554,7 +584,22 @@ function buildZoneSettingsPanel(zone, displays) {
   // Anchor Sub-controls
   const anchorRow = document.createElement('div');
   anchorRow.className = 'zone-inline-row';
-  if (draft.anchor.type === 'monitorArea') {
+  if (draft.strategy.type === 'freeform') {
+    const dispSel = document.createElement('select');
+    dispSel.className = 'select-control';
+    displays.forEach((d, idx) => {
+      const opt = document.createElement('option');
+      opt.value = String(idx);
+      opt.textContent = d.label;
+      if (idx === draft.anchor.displayIndex) opt.selected = true;
+      dispSel.appendChild(opt);
+    });
+    dispSel.addEventListener('change', () => {
+      draft.anchor.displayIndex = Number(dispSel.value) || 0;
+      saveDraft(true);
+    });
+    anchorRow.append('目标显示器', dispSel);
+  } else if (draft.anchor.type === 'monitorArea') {
     const dispSel = document.createElement('select');
     dispSel.className = 'select-control';
     displays.forEach((d, idx) => {
@@ -731,6 +776,11 @@ function buildZoneSettingsPanel(zone, displays) {
       saveDraft(true);
     });
     stratRow.append('横向步进(px)', dxIn, '纵向步进(px)', dyIn);
+  } else if (draft.strategy.type === 'freeform') {
+    const info = document.createElement('span');
+    info.className = 'freeform-summary';
+    info.textContent = `已记录 ${unitCount} 个独立窗口坐标 · 切换上方策略可覆盖重排`;
+    stratRow.appendChild(info);
   }
   if (stratRow.childNodes.length > 0) panel.appendChild(stratRow);
 
@@ -841,7 +891,7 @@ function createZoneUnitGridCard(unit, idx, currentZoneId, currentZoneUnits) {
     outBtn.type = 'button';
     outBtn.className = 'btn btn-subtle btn-card-mini btn-danger-hover';
     outBtn.textContent = '×';
-    outBtn.title = '移出到「不参与排版」';
+    outBtn.title = '移出到「不参与排版」（会同步取消单扩展勾选，但保留原区规则与自由坐标）';
     outBtn.addEventListener('click', async (e) => {
       e.stopPropagation();
       try {
@@ -854,13 +904,14 @@ function createZoneUnitGridCard(unit, idx, currentZoneId, currentZoneUnits) {
     });
     actions.appendChild(outBtn);
   } else {
-    const zones = state.view?.settings?.zones || [];
+    const zones = (state.view?.zoneProjections || []).map((zp) => zp.zone);
     if (zones.length > 0) {
+      const targetName = zones[0].displayName || zones[0].name || '排版区';
       const inBtn = document.createElement('button');
       inBtn.type = 'button';
       inBtn.className = 'btn btn-primary-soft btn-card-mini';
       inBtn.textContent = '+';
-      inBtn.title = `放入 ${zones[0].name}`;
+      inBtn.title = `放入 ${targetName}`;
       inBtn.addEventListener('click', async (e) => {
         e.stopPropagation();
         try {
@@ -937,7 +988,7 @@ function createZoneUnitRow(unit, currentZoneId, currentZoneUnits) {
     outBtn.type = 'button';
     outBtn.className = 'btn btn-subtle btn-xs';
     outBtn.textContent = '移出';
-    outBtn.title = '设为不参与排版';
+    outBtn.title = '设为不参与排版（同步取消单扩展勾选，但保留原区规则与自由坐标）';
     outBtn.addEventListener('click', async () => {
       try {
         const view = await callHub('AssignUnitZone', unit.profileUid, unit.carrierKey, 'none');
@@ -949,12 +1000,13 @@ function createZoneUnitRow(unit, currentZoneId, currentZoneUnits) {
     });
     row.appendChild(outBtn);
   } else {
-    const zones = state.view?.settings?.zones || [];
+    const zones = (state.view?.zoneProjections || []).map((zp) => zp.zone);
     if (zones.length > 0) {
+      const targetName = zones[0].displayName || zones[0].name || '排版区';
       const inBtn = document.createElement('button');
       inBtn.type = 'button';
       inBtn.className = 'btn btn-primary-soft btn-xs';
-      inBtn.textContent = `放入 ${zones[0].name}`;
+      inBtn.textContent = `放入 ${targetName}`;
       inBtn.addEventListener('click', async () => {
         try {
           const view = await callHub('AssignUnitZone', unit.profileUid, unit.carrierKey, zones[0].id);
@@ -999,7 +1051,7 @@ function renderZones() {
     const zName = document.createElement('span');
     zName.className = 'zone-name';
     zName.dataset.zoneName = z.id;
-    zName.textContent = z.name;
+    zName.textContent = z.displayName || z.name;
 
     const pill = document.createElement('span');
     pill.className = 'zone-rule-pill';
@@ -1032,6 +1084,39 @@ function renderZones() {
       });
     });
 
+    if (projections.length >= 2) {
+      const mergeSel = document.createElement('select');
+      mergeSel.className = 'select-control select-xs zone-merge-select';
+      mergeSel.title = '将该区全部窗口合并到另一个排版区';
+      const defaultOpt = document.createElement('option');
+      defaultOpt.value = '';
+      defaultOpt.textContent = '合并到…';
+      mergeSel.appendChild(defaultOpt);
+      for (const otherZp of projections) {
+        if (otherZp.zone.id === z.id) continue;
+        const opt = document.createElement('option');
+        opt.value = otherZp.zone.id;
+        opt.textContent = otherZp.zone.displayName || otherZp.zone.name || otherZp.zone.id;
+        mergeSel.appendChild(opt);
+      }
+      mergeSel.addEventListener('change', async () => {
+        const targetId = mergeSel.value;
+        if (!targetId) return;
+        try {
+          const res = await callHub('MergeZoneInto', z.id, targetId);
+          if (res?.activeZoneKey && (state.expandedZoneId === z.id || state.expandedZoneId === targetId)) {
+            state.expandedZoneId = res.activeZoneKey;
+          }
+          applyIncomingView(res.state);
+          showToast('已合并排版区');
+        } catch (err) {
+          showToast(err?.message || String(err), true);
+          renderZones();
+        }
+      });
+      actions.appendChild(mergeSel);
+    }
+
     const cfgBtn = document.createElement('button');
     cfgBtn.type = 'button';
     cfgBtn.className = 'btn btn-subtle btn-xs';
@@ -1060,13 +1145,16 @@ function renderZones() {
       fitBtn.className = 'btn btn-primary-soft btn-xs';
       fitBtn.textContent = `一键适配 ${fitCols}×${fitRows} 网格`;
       fitBtn.addEventListener('click', async () => {
-        const nextZone = JSON.parse(JSON.stringify(z));
-        nextZone.strategy.type = 'grid';
-        nextZone.strategy.cols = fitCols;
-        nextZone.strategy.rows = fitRows;
         try {
-          const view = await callHub('SaveZone', nextZone);
-          applyIncomingView(view);
+          const res = await callHub('UpdateZoneRule', z.id, {
+            name: z.name,
+            anchor: z.anchor,
+            strategy: { ...z.strategy, type: 'grid', cols: fitCols, rows: fitRows }
+          });
+          if (res?.activeZoneKey && state.expandedZoneId === z.id) {
+            state.expandedZoneId = res.activeZoneKey;
+          }
+          applyIncomingView(res.state);
           showToast(`已切换为 ${fitCols}×${fitRows} 网格`);
         } catch (err) {
           showToast(err?.message || String(err), true);
@@ -1077,7 +1165,7 @@ function renderZones() {
     }
 
     if (state.expandedZoneId === z.id) {
-      card.appendChild(buildZoneSettingsPanel(z, displays));
+      card.appendChild(buildZoneSettingsPanel(z, displays, zp.units?.length || 0));
     }
 
     const list = document.createElement('div');
@@ -1165,7 +1253,7 @@ function renderZones() {
   if (unassigned.length === 0) {
     const empty = document.createElement('div');
     empty.className = 'empty-hint';
-    empty.textContent = '把不排版的窗口拖到这里或点击「×」移出';
+    empty.textContent = '把不排版的窗口拖到这里或点击「×」移出（同步取消单扩展勾选，但保留原区规则与自由坐标）';
     noneList.appendChild(empty);
   } else {
     unassigned.forEach((u, idx) => {
@@ -1566,16 +1654,19 @@ function bindEvents() {
   els.btnViewGrid?.addEventListener('click', () => setZoneViewMode('grid'));
   els.btnViewList?.addEventListener('click', () => setZoneViewMode('list'));
 
+  els.btnCaptureDesktop.addEventListener('click', () => {
+    runBusyAction(els.btnCaptureDesktop, async () => {
+      const res = await callHub('CaptureDesktopLayout');
+      showToast(res.message, !res.ok);
+    });
+  });
+
   els.btnAddZone.addEventListener('click', async () => {
-    const zones = state.view?.settings?.zones || [];
-    const newZone = {
-      id: makeId('zone'),
-      name: `排版区 ${zones.length + 1}`,
-      anchor: { type: 'monitorArea', displayIndex: 0, areaPreset: 'full', fixedRect: { left: -7, top: 0, width: 654, height: 520 } },
-      strategy: { type: 'tile', gap: 0, wrapMode: 'anchor', cols: 2, rows: 2, offsetX: 28, offsetY: 28 }
-    };
-    const view = await callHub('SaveZone', newZone);
-    state.expandedZoneId = newZone.id;
+    const view = await callHub('CreateDraftZone');
+    const drafts = (view?.zoneProjections || []).filter((zp) => zp.zone.id.startsWith('draft-'));
+    if (drafts.length > 0) {
+      state.expandedZoneId = drafts[drafts.length - 1].zone.id;
+    }
     applyIncomingView(view);
   });
 
