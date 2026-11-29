@@ -1,6 +1,7 @@
 package coordinator
 
 import (
+	"fmt"
 	"testing"
 
 	"chrome-window-tiler-hub/internal/model"
@@ -536,5 +537,57 @@ func TestResolveZoneRectsCustomTileSizeFitsZeroOverflow(t *testing.T) {
 		if r.Width != 640 || r.Height != 450 {
 			t.Fatalf("expected 640x450, got %+v", r)
 		}
+	}
+}
+
+func TestComputeGridPositionsForUnitsMonotonicAndNoBackwardWrap(t *testing.T) {
+	wa := model.Rect{Left: 0, Top: 0, Width: 1920, Height: 1040}
+
+	// Case 1: 4x5 grid (capacity=20) with units #0..#15 at ZoneOrder 4..19 and #16..#19 at ZoneOrder 20..23.
+	// Must compact monotonically 0..19 instead of wrapping #16..#19 backward into Row 1 (cells 0..3).
+	units20 := make([]model.WindowUnit, 20)
+	for i := 0; i < 20; i++ {
+		units20[i] = model.WindowUnit{ID: fmt.Sprintf("u-%d", i), ZoneOrder: 4 + i}
+	}
+	want20 := ComputeGridPositions(wa, 4, 5, 20, 0, true)
+	got20 := ComputeGridPositionsForUnits(wa, 4, 5, units20, 0, true)
+	if len(got20) != 20 {
+		t.Fatalf("expected 20 rects, got %d", len(got20))
+	}
+	if got20[0] != want20[0] || got20[16] != want20[16] {
+		t.Fatalf("expected units[0] at Row1Col0=%+v and units[16] at Row5Col0=%+v, got [0]=%+v [16]=%+v",
+			want20[0], want20[16], got20[0], got20[16])
+	}
+	for i := range want20 {
+		if got20[i] != want20[i] {
+			t.Fatalf("unit[%d] rect = %+v, want sequential %+v", i, got20[i], want20[i])
+		}
+	}
+
+	// Case 2: Duplicate ZoneOrder collision (0, 0, 1, 1 in 2x2 grid) -> sequential 0..3.
+	unitsDup := []model.WindowUnit{
+		{ID: "a", ZoneOrder: 0},
+		{ID: "b", ZoneOrder: 0},
+		{ID: "c", ZoneOrder: 1},
+		{ID: "d", ZoneOrder: 1},
+	}
+	want4 := ComputeGridPositions(wa, 2, 2, 4, 0, true)
+	gotDup := ComputeGridPositionsForUnits(wa, 2, 2, unitsDup, 0, true)
+	for i := range want4 {
+		if gotDup[i] != want4[i] {
+			t.Fatalf("dup unit[%d] rect = %+v, want sequential %+v", i, gotDup[i], want4[i])
+		}
+	}
+
+	// Case 3: Sparse offline hole preserved (ZoneOrder 3, 4 in 3x2) + inherited ZoneOrder 100000 -> cell 5.
+	unitsSparse := []model.WindowUnit{
+		{ID: "r2c0", ZoneOrder: 3},
+		{ID: "r2c1", ZoneOrder: 4},
+		{ID: "r2c2", ZoneOrder: 100000},
+	}
+	all6 := ComputeGridPositions(wa, 3, 2, 6, 0, true)
+	gotSparse := ComputeGridPositionsForUnits(wa, 3, 2, unitsSparse, 0, true)
+	if gotSparse[0] != all6[3] || gotSparse[1] != all6[4] || gotSparse[2] != all6[5] {
+		t.Fatalf("expected sparse cells 3,4,5, got %+v vs %+v", gotSparse, all6[3:])
 	}
 }

@@ -1445,6 +1445,48 @@ func maxZoneOrderInProjection(zp model.ZoneProjection) int {
 	return maxOrder
 }
 
+func shouldCompactGridOrders(targetZP model.ZoneProjection, appendCount int) bool {
+	if targetZP.Zone.Strategy.Type != "grid" || appendCount <= 0 {
+		return false
+	}
+	cols := max(1, targetZP.Zone.Strategy.Cols)
+	rows := max(1, targetZP.Zone.Strategy.Rows)
+	capacity := cols * rows
+	nextOrder := maxZoneOrderInProjection(targetZP) + 1
+	return nextOrder+appendCount > capacity
+}
+
+func addBatchPlacement(
+	batches map[string]*profilePatchBatch,
+	uid string,
+	carrierKey string,
+	rule model.ZoneRule,
+	order int,
+	ff *model.Rect,
+	selectCarrier bool,
+) {
+	b := batches[uid]
+	if b == nil {
+		b = &profilePatchBatch{
+			selection:  make(map[string]bool),
+			placements: make(map[string]model.CarrierPlacement),
+		}
+		batches[uid] = b
+	}
+	if selectCarrier {
+		if b.selection == nil {
+			b.selection = make(map[string]bool)
+		}
+		b.selection[carrierKey] = true
+	}
+	rCopy := rule
+	b.placements[carrierKey] = model.CarrierPlacement{
+		Zone:         &rCopy,
+		ZoneOrder:    order,
+		FreeformRect: ff,
+	}
+}
+
 func findUnitInPlan(plan coordinator.PlanResult, unitID string) (model.WindowUnit, bool) {
 	for _, zp := range plan.ZoneProjections {
 		for _, u := range zp.Units {
@@ -1704,24 +1746,22 @@ func (s HubService) MergeZoneInto(sourceZoneKey, targetZoneKey string) (model.Zo
 	nextOrder := maxZoneOrderInProjection(dstZP) + 1
 	batches := make(map[string]*profilePatchBatch)
 	trackedIDs := make([]string, 0, len(srcZP.Units)+len(dstZP.Units))
-	for _, u := range dstZP.Units {
+	compact := shouldCompactGridOrders(dstZP, len(srcZP.Units))
+	for i, u := range dstZP.Units {
 		trackedIDs = append(trackedIDs, u.ID)
+		if compact {
+			ff := resolveFreeformRectForTarget(u, dstZP, plan, settings.Global.WinBorderComp)
+			addBatchPlacement(batches, u.ProfileUID, u.CarrierKey, targetRule, i, ff, false)
+		}
+	}
+	if compact {
+		nextOrder = len(dstZP.Units)
 	}
 
 	for i, u := range srcZP.Units {
 		trackedIDs = append(trackedIDs, u.ID)
-		b := batches[u.ProfileUID]
-		if b == nil {
-			b = &profilePatchBatch{placements: make(map[string]model.CarrierPlacement)}
-			batches[u.ProfileUID] = b
-		}
-		rCopy := targetRule
 		ff := resolveFreeformRectForTarget(u, dstZP, plan, settings.Global.WinBorderComp)
-		b.placements[u.CarrierKey] = model.CarrierPlacement{
-			Zone:         &rCopy,
-			ZoneOrder:    nextOrder + i,
-			FreeformRect: ff,
-		}
+		addBatchPlacement(batches, u.ProfileUID, u.CarrierKey, targetRule, nextOrder+i, ff, false)
 	}
 
 	okCount, errs := s.app.applyProfileBatches(batches)
@@ -1789,12 +1829,39 @@ func (s HubService) MoveProfileUnitsToZone(profileUID, sourceZoneKey, targetZone
 	}
 
 	targetRule := model.NormalizeZoneRule(targetZP.Zone.Rule())
-	nextOrder := maxZoneOrderInProjection(targetZP) + 1
-	placements := make(map[string]model.CarrierPlacement, len(unitsToMove))
 	trackedIDs := make([]string, 0, len(targetZP.Units)+len(unitsToMove))
 	for _, u := range targetZP.Units {
 		trackedIDs = append(trackedIDs, u.ID)
 	}
+
+	if shouldCompactGridOrders(targetZP, len(unitsToMove)) {
+		batches := make(map[string]*profilePatchBatch)
+		for i, u := range targetZP.Units {
+			ff := resolveFreeformRectForTarget(u, targetZP, plan, settings.Global.WinBorderComp)
+			addBatchPlacement(batches, u.ProfileUID, u.CarrierKey, targetRule, i, ff, false)
+		}
+		baseOrder := len(targetZP.Units)
+		for i, u := range unitsToMove {
+			trackedIDs = append(trackedIDs, u.ID)
+			ff := resolveFreeformRectForTarget(u, targetZP, plan, settings.Global.WinBorderComp)
+			addBatchPlacement(batches, u.ProfileUID, u.CarrierKey, targetRule, baseOrder+i, ff, false)
+		}
+		okCount, errs := s.app.applyProfileBatches(batches)
+		if okCount > 0 && strings.HasPrefix(targetZoneKey, "draft-") {
+			s.app.removeDraftZone(targetZoneKey)
+		}
+		view := s.app.buildStateView()
+		_ = stateEvent.Broadcast(view)
+		activeKey := resolveActiveZoneKey(view.ZoneProjections, trackedIDs, targetRule)
+		res := model.ZoneMutationResult{State: view, ActiveZoneKey: activeKey}
+		if len(errs) > 0 {
+			return res, fmt.Errorf("移入目标区失败（扩展未确认）: %s", joinErrors(errs))
+		}
+		return res, nil
+	}
+
+	nextOrder := maxZoneOrderInProjection(targetZP) + 1
+	placements := make(map[string]model.CarrierPlacement, len(unitsToMove))
 	for i, u := range unitsToMove {
 		trackedIDs = append(trackedIDs, u.ID)
 		rCopy := targetRule
@@ -1843,11 +1910,35 @@ func (s HubService) AssignUnitZone(profileUID, carrierKey, targetZoneKey string)
 	}
 
 	targetRule := model.NormalizeZoneRule(targetZP.Zone.Rule())
-	nextOrder := maxZoneOrderInProjection(targetZP) + 1
 	unitID := profileUID + "::" + carrierKey
 	u, _ := findUnitInPlan(plan, unitID)
 	ff := resolveFreeformRectForTarget(u, targetZP, plan, settings.Global.WinBorderComp)
 
+	if shouldCompactGridOrders(targetZP, 1) {
+		batches := make(map[string]*profilePatchBatch)
+		order := 0
+		for _, existing := range targetZP.Units {
+			if existing.ID == unitID {
+				continue
+			}
+			exFF := resolveFreeformRectForTarget(existing, targetZP, plan, settings.Global.WinBorderComp)
+			addBatchPlacement(batches, existing.ProfileUID, existing.CarrierKey, targetRule, order, exFF, false)
+			order++
+		}
+		addBatchPlacement(batches, profileUID, carrierKey, targetRule, order, ff, true)
+		okCount, errs := s.app.applyProfileBatches(batches)
+		if okCount > 0 && strings.HasPrefix(targetZoneKey, "draft-") {
+			s.app.removeDraftZone(targetZoneKey)
+		}
+		view := s.app.buildStateView()
+		_ = stateEvent.Broadcast(view)
+		if len(errs) > 0 {
+			return view, fmt.Errorf("分配排版区失败（扩展未确认）: %s", joinErrors(errs))
+		}
+		return view, nil
+	}
+
+	nextOrder := maxZoneOrderInProjection(targetZP) + 1
 	rCopy := targetRule
 	placements := map[string]model.CarrierPlacement{
 		carrierKey: {

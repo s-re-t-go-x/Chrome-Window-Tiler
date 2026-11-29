@@ -681,7 +681,9 @@ func ComputeStackPositions(startRect model.Rect, count int) []model.Rect {
 	return out
 }
 
-// ComputeGridPositionsForUnits assigns grid cells honoring fixed-cell ZoneOrder in [0, cols*rows).
+// ComputeGridPositionsForUnits assigns grid cells honoring monotonic fixed-cell ZoneOrder in [0, cols*rows).
+// If fixed-cell orders collide or remaining units cannot fit strictly after the highest fixed cell within
+// capacity, it compacts to sequential 0..count-1 order so grid layout always matches unit list order (#1..#N).
 func ComputeGridPositionsForUnits(bounds model.Rect, cols, rows int, units []model.WindowUnit, gap int, winBorderComp bool) []model.Rect {
 	count := len(units)
 	if count <= 0 {
@@ -694,50 +696,33 @@ func ComputeGridPositionsForUnits(bounds model.Rect, cols, rows int, units []mod
 		rows = 1
 	}
 	capacity := cols * rows
-	cells := ComputeGridPositions(bounds, cols, rows, capacity, gap, winBorderComp)
+	if count > capacity {
+		return ComputeGridPositions(bounds, cols, rows, count, gap, winBorderComp)
+	}
 
 	assigned := make([]int, count)
-	for i := range assigned {
-		assigned[i] = -1
-	}
-	occupied := make([]bool, capacity)
-
+	prevCell := -1
 	for i, u := range units {
-		if u.ZoneOrder >= 0 && u.ZoneOrder < capacity && !occupied[u.ZoneOrder] {
+		if u.ZoneOrder >= 0 && u.ZoneOrder < capacity {
+			if u.ZoneOrder <= prevCell {
+				return ComputeGridPositions(bounds, cols, rows, count, gap, winBorderComp)
+			}
 			assigned[i] = u.ZoneOrder
-			occupied[u.ZoneOrder] = true
-		}
-	}
-
-	nextFree := 0
-	overflowCount := 0
-	for i := range units {
-		if assigned[i] >= 0 {
+			prevCell = u.ZoneOrder
 			continue
 		}
-		for nextFree < capacity && occupied[nextFree] {
-			nextFree++
+		nextCell := prevCell + 1
+		if nextCell >= capacity {
+			return ComputeGridPositions(bounds, cols, rows, count, gap, winBorderComp)
 		}
-		if nextFree < capacity {
-			assigned[i] = nextFree
-			occupied[nextFree] = true
-			nextFree++
-		} else {
-			assigned[i] = capacity + overflowCount
-			overflowCount++
-		}
+		assigned[i] = nextCell
+		prevCell = nextCell
 	}
 
-	var allRects []model.Rect
-	if overflowCount > 0 {
-		allRects = ComputeGridPositions(bounds, cols, rows, capacity+overflowCount, gap, winBorderComp)
-	} else {
-		allRects = cells
-	}
-
+	cells := ComputeGridPositions(bounds, cols, rows, capacity, gap, winBorderComp)
 	results := make([]model.Rect, count)
 	for i, slotIdx := range assigned {
-		results[i] = allRects[slotIdx]
+		results[i] = cells[slotIdx]
 	}
 	return results
 }

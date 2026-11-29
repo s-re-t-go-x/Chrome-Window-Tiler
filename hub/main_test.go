@@ -840,3 +840,91 @@ func TestHubServiceMoveProfileUnitsToZone(t *testing.T) {
 			countInZone(res2.State, keyC, "p1"), len(res2.State.UnassignedUnits))
 	}
 }
+
+func TestHubServiceMoveProfileBackIntoGridCompactsZoneOrder(t *testing.T) {
+	svc, srv, addr := setupTestHubService(t)
+
+	grid2x2 := model.ZoneRule{
+		Name:     "二乘二",
+		Anchor:   model.ZoneAnchor{Type: "monitorArea", DisplayIndex: 0, AreaPreset: "full"},
+		Strategy: model.ZoneStrategy{Type: "grid", Cols: 2, Rows: 2, Gap: 0},
+	}
+	sideZone := model.ZoneRule{
+		Name:     "暂存区",
+		Anchor:   model.ZoneAnchor{Type: "monitorArea", DisplayIndex: 0, AreaPreset: "rightHalf"},
+		Strategy: model.ZoneStrategy{Type: "stack"},
+	}
+
+	ws1 := model.Workspace{
+		Version:        2,
+		ActivePresetID: "pr1",
+		Presets: []model.Preset{{
+			ID: "pr1",
+			IndependentSlots: []model.Slot{
+				{ID: "a1", Name: "A1", URL: "https://a1.com", Selected: model.BoolPtr(true)},
+				{ID: "a2", Name: "A2", URL: "https://a2.com", Selected: model.BoolPtr(true)},
+				{ID: "hold", Name: "Hold", URL: "https://hold.com", Selected: model.BoolPtr(true)},
+			},
+		}},
+	}
+	ws2 := model.Workspace{
+		Version:        2,
+		ActivePresetID: "pr2",
+		Presets: []model.Preset{{
+			ID: "pr2",
+			IndependentSlots: []model.Slot{
+				{ID: "b1", Name: "B1", URL: "https://b1.com", Selected: model.BoolPtr(true)},
+				{ID: "b2", Name: "B2", URL: "https://b2.com", Selected: model.BoolPtr(true)},
+			},
+		}},
+	}
+
+	connectMockExt(t, srv, addr, "p1", ws1, model.HubMeta{
+		Alias: "号1",
+		Placements: map[string]model.CarrierPlacement{
+			"ind-a1":   {Zone: &grid2x2, ZoneOrder: 0},
+			"ind-a2":   {Zone: &grid2x2, ZoneOrder: 1},
+			"ind-hold": {Zone: &sideZone, ZoneOrder: 0},
+		},
+	}, nil)
+	connectMockExt(t, srv, addr, "p2", ws2, model.HubMeta{
+		Alias: "号2",
+		Placements: map[string]model.CarrierPlacement{
+			"ind-b1": {Zone: &grid2x2, ZoneOrder: 2},
+			"ind-b2": {Zone: &grid2x2, ZoneOrder: 3},
+		},
+	}, nil)
+
+	gridKey := model.DeriveZoneKey(grid2x2)
+	sideKey := model.DeriveZoneKey(sideZone)
+
+	// Move p1 out of grid2x2 to sideZone, leaving p2 at ZoneOrder 2,3 in grid2x2
+	if _, err := svc.MoveProfileUnitsToZone("p1", gridKey, sideKey); err != nil {
+		t.Fatalf("move p1 out failed: %v", err)
+	}
+	// Move p1 back (only p1 from sideZone? MoveProfileUnitsToZone moves all of p1 in sideZone, so let's move ind-a1 & ind-a2 back individually or move zone)
+	// First check AssignUnitZone for ind-a1 and ind-a2 back into gridKey
+	if _, err := svc.AssignUnitZone("p1", "ind-a1", gridKey); err != nil {
+		t.Fatalf("assign ind-a1 back failed: %v", err)
+	}
+	if _, err := svc.AssignUnitZone("p1", "ind-a2", gridKey); err != nil {
+		t.Fatalf("assign ind-a2 back failed: %v", err)
+	}
+
+	p1, _ := srv.GetProfile("p1")
+	p2, _ := srv.GetProfile("p2")
+	if p2.HubMeta.Placements["ind-b1"].ZoneOrder != 0 || p2.HubMeta.Placements["ind-b2"].ZoneOrder != 1 ||
+		p1.HubMeta.Placements["ind-a1"].ZoneOrder != 2 || p1.HubMeta.Placements["ind-a2"].ZoneOrder != 3 {
+		t.Fatalf("expected compacted ZoneOrder p2=(0,1) p1=(2,3), got p2=(%d,%d) p1=(%d,%d)",
+			p2.HubMeta.Placements["ind-b1"].ZoneOrder, p2.HubMeta.Placements["ind-b2"].ZoneOrder,
+			p1.HubMeta.Placements["ind-a1"].ZoneOrder, p1.HubMeta.Placements["ind-a2"].ZoneOrder)
+	}
+
+	_, profiles, displays, plan := svc.app.currentPlan("")
+	_ = profiles
+	_ = displays
+	if plan.RectsByProfile["p2"]["ind-b1"].Top != 0 || plan.RectsByProfile["p1"]["ind-a1"].Top == 0 {
+		t.Fatalf("expected p2 in row 1 and p1 in row 2 matching #1..#4, got p2=%+v p1=%+v",
+			plan.RectsByProfile["p2"]["ind-b1"], plan.RectsByProfile["p1"]["ind-a1"])
+	}
+}
