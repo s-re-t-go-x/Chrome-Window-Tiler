@@ -54,9 +54,10 @@ type HubApp struct {
 	profileOrderMu sync.Mutex
 	profileOrder   []string
 
-	winMu   sync.Mutex
-	mainWin *mygo.Window
-	iconPNG []byte
+	winMu        sync.Mutex
+	mainWin      *mygo.Window
+	iconPNG      []byte
+	saveDialogFn func(opts mygo.SaveDialogOptions) (string, error)
 }
 
 type HubService struct {
@@ -976,13 +977,40 @@ func sanitizeBackupFileName(alias, fallback string) string {
 	return cleaned
 }
 
-func (s HubService) ExportAllProfilesZip() (model.ExportZipResult, error) {
-	settings := s.app.store.Snapshot()
-	profiles := s.app.relay.ProfilesSnapshot()
-	if len(profiles) == 0 {
-		return model.ExportZipResult{}, errors.New("当前没有在线的 Profile 可导出")
+func (a *HubApp) currentMainWin() *mygo.Window {
+	a.winMu.Lock()
+	defer a.winMu.Unlock()
+	return a.mainWin
+}
+
+func (a *HubApp) showSaveDialog(opts mygo.SaveDialogOptions) (string, error) {
+	if a.saveDialogFn != nil {
+		return a.saveDialogFn(opts)
 	}
-	s.app.sortProfilesByOrder(profiles)
+	if opts.Parent == nil {
+		opts.Parent = a.currentMainWin()
+	}
+	return mygo.Dialog.Save(opts)
+}
+
+func defaultSavePath(fileName string) string {
+	home, err := os.UserHomeDir()
+	if err == nil && home != "" {
+		dl := filepath.Join(home, "Downloads")
+		if info, statErr := os.Stat(dl); statErr == nil && info.IsDir() {
+			return filepath.Join(dl, fileName)
+		}
+	}
+	return fileName
+}
+
+func (a *HubApp) buildAllProfilesZipBytes() (string, []byte, int, error) {
+	settings := a.store.Snapshot()
+	profiles := a.relay.ProfilesSnapshot()
+	if len(profiles) == 0 {
+		return "", nil, 0, errors.New("当前没有在线的 Profile 可导出")
+	}
+	a.sortProfilesByOrder(profiles)
 
 	var buf bytes.Buffer
 	zw := zip.NewWriter(&buf)
@@ -1004,16 +1032,16 @@ func (s HubService) ExportAllProfilesZip() (model.ExportZipResult, error) {
 		rawWS, err := json.MarshalIndent(ws, "", "  ")
 		if err != nil {
 			_ = zw.Close()
-			return model.ExportZipResult{}, err
+			return "", nil, 0, err
 		}
 		fw, err := zw.Create(relPath)
 		if err != nil {
 			_ = zw.Close()
-			return model.ExportZipResult{}, err
+			return "", nil, 0, err
 		}
 		if _, err := fw.Write(rawWS); err != nil {
 			_ = zw.Close()
-			return model.ExportZipResult{}, err
+			return "", nil, 0, err
 		}
 
 		metaCopy := p.HubMeta
@@ -1039,25 +1067,110 @@ func (s HubService) ExportAllProfilesZip() (model.ExportZipResult, error) {
 	rawBundle, err := json.MarshalIndent(bundle, "", "  ")
 	if err != nil {
 		_ = zw.Close()
-		return model.ExportZipResult{}, err
+		return "", nil, 0, err
 	}
 	bw, err := zw.Create("hub-backup.json")
 	if err != nil {
 		_ = zw.Close()
-		return model.ExportZipResult{}, err
+		return "", nil, 0, err
 	}
 	if _, err := bw.Write(rawBundle); err != nil {
 		_ = zw.Close()
-		return model.ExportZipResult{}, err
+		return "", nil, 0, err
 	}
 	if err := zw.Close(); err != nil {
-		return model.ExportZipResult{}, err
+		return "", nil, 0, err
 	}
 
+	fileName := fmt.Sprintf("tiler-hub-backup-%s.zip", time.Now().Format("20060102-150405"))
+	return fileName, buf.Bytes(), len(bundleProfiles), nil
+}
+
+func (s HubService) ExportAllProfilesZip() (model.ExportZipResult, error) {
+	fileName, rawZip, count, err := s.app.buildAllProfilesZipBytes()
+	if err != nil {
+		return model.ExportZipResult{}, err
+	}
 	return model.ExportZipResult{
-		FileName:     fmt.Sprintf("tiler-hub-backup-%s.zip", time.Now().Format("20060102-150405")),
-		Base64Data:   base64.StdEncoding.EncodeToString(buf.Bytes()),
-		ProfileCount: len(bundleProfiles),
+		FileName:     fileName,
+		Base64Data:   base64.StdEncoding.EncodeToString(rawZip),
+		ProfileCount: count,
+	}, nil
+}
+
+func (s HubService) ExportAllProfilesZipToFile() (model.SaveExportResult, error) {
+	fileName, rawZip, count, err := s.app.buildAllProfilesZipBytes()
+	if err != nil {
+		return model.SaveExportResult{}, err
+	}
+	savedPath, err := s.app.showSaveDialog(mygo.SaveDialogOptions{
+		Title:             "导出全部 Profile 配置 (ZIP)",
+		DefaultPath:       defaultSavePath(fileName),
+		CreateDirectories: true,
+		Filters: []mygo.FileFilter{
+			{Name: "ZIP 备份包", Extensions: []string{"zip"}},
+		},
+	})
+	if err != nil {
+		if errors.Is(err, mygo.ErrCanceled) {
+			return model.SaveExportResult{Canceled: true}, nil
+		}
+		return model.SaveExportResult{}, err
+	}
+	if strings.TrimSpace(savedPath) == "" {
+		return model.SaveExportResult{Canceled: true}, nil
+	}
+	if !strings.EqualFold(filepath.Ext(savedPath), ".zip") {
+		savedPath += ".zip"
+	}
+	if err := os.WriteFile(savedPath, rawZip, 0o644); err != nil {
+		return model.SaveExportResult{}, fmt.Errorf("写入备份文件失败: %w", err)
+	}
+	return model.SaveExportResult{
+		SavedPath:    savedPath,
+		FileName:     filepath.Base(savedPath),
+		ProfileCount: count,
+	}, nil
+}
+
+func (s HubService) ExportProfileJSONToFile(uid string) (model.SaveExportResult, error) {
+	prof, ok := s.app.relay.GetProfile(uid)
+	if !ok {
+		return model.SaveExportResult{}, errors.New("Profile 已离线")
+	}
+	ws := model.NormalizeWorkspace(prof.Workspace)
+	rawJSON, err := json.MarshalIndent(ws, "", "  ")
+	if err != nil {
+		return model.SaveExportResult{}, err
+	}
+	fileName := sanitizeBackupFileName(prof.Alias, "profile") + "-config.json"
+	savedPath, err := s.app.showSaveDialog(mygo.SaveDialogOptions{
+		Title:             fmt.Sprintf("导出「%s」配置 (JSON)", prof.Alias),
+		DefaultPath:       defaultSavePath(fileName),
+		CreateDirectories: true,
+		Filters: []mygo.FileFilter{
+			{Name: "JSON 配置文件", Extensions: []string{"json"}},
+		},
+	})
+	if err != nil {
+		if errors.Is(err, mygo.ErrCanceled) {
+			return model.SaveExportResult{Canceled: true}, nil
+		}
+		return model.SaveExportResult{}, err
+	}
+	if strings.TrimSpace(savedPath) == "" {
+		return model.SaveExportResult{Canceled: true}, nil
+	}
+	if !strings.EqualFold(filepath.Ext(savedPath), ".json") {
+		savedPath += ".json"
+	}
+	if err := os.WriteFile(savedPath, rawJSON, 0o644); err != nil {
+		return model.SaveExportResult{}, fmt.Errorf("写入配置文件失败: %w", err)
+	}
+	return model.SaveExportResult{
+		SavedPath:    savedPath,
+		FileName:     filepath.Base(savedPath),
+		ProfileCount: 1,
 	}, nil
 }
 

@@ -976,6 +976,13 @@ html, body {
   gap: 8px;
 }
 
+.drawer-subbar .btn.is-active {
+  background: var(--primary-soft);
+  border-color: var(--primary-border);
+  color: var(--primary);
+  font-weight: 600;
+}
+
 .drawer-subbar-hint {
   font-size: 12px;
   color: var(--text-muted);
@@ -984,10 +991,64 @@ html, body {
 .drawer-tool-panel {
   padding: 10px 16px;
   border-bottom: 1px solid var(--border);
-  background: var(--primary-soft);
+  background: var(--bg);
+}
+
+.tool-panel-card {
+  background: var(--surface);
+  border: 1px solid var(--border-strong);
+  border-radius: var(--radius);
+  padding: 10px 12px;
+  box-shadow: var(--shadow-sm);
   display: flex;
   flex-direction: column;
+  gap: 10px;
+}
+
+.tool-panel-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
   gap: 8px;
+}
+
+.tool-panel-title {
+  font-size: 13px;
+  font-weight: 700;
+  color: var(--text);
+}
+
+.tool-divider {
+  height: 1px;
+  background: var(--border);
+}
+
+.tool-field {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.tool-field-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.tool-field-label {
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--text-muted);
+}
+
+.tool-panel-footer {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding-top: 6px;
+  border-top: 1px solid var(--border);
 }
 
 .copy-select-all {
@@ -1012,16 +1073,24 @@ html, body {
   display: inline-flex;
   align-items: center;
   gap: 5px;
-  padding: 3px 8px;
+  padding: 4px 9px;
   border-radius: var(--radius-sm);
   border: 1px solid var(--border);
-  background: var(--surface);
+  background: var(--surface-subtle);
   font-size: 12px;
   cursor: pointer;
+  transition: border-color 0.12s ease, background 0.12s ease;
 }
 
 .copy-target-item:hover {
   border-color: var(--primary-border);
+}
+
+.copy-target-item:has(input:checked) {
+  border-color: var(--primary-border);
+  background: var(--primary-soft);
+  color: var(--primary);
+  font-weight: 600;
 }
 
 .batch-row { display: flex; align-items: center; gap: 6px; }

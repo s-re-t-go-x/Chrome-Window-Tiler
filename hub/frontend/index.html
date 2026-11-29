@@ -141,42 +141,60 @@
       </div>
 
       <div class="drawer-tool-panel hidden" id="drawerCopyPanel">
-        <div class="batch-row">
-          <select id="copyConfigMode" class="select-control flex-1">
-            <option value="appendActivePreset">仅复制当前方案（追加为新方案）</option>
-            <option value="overwriteAll">全量覆盖目标整套配置</option>
-          </select>
-          <label class="copy-select-all">
-            <input type="checkbox" id="copySelectAll">
-            <span>全选其他号</span>
-          </label>
-        </div>
-        <div class="copy-target-list" id="copyTargetList"></div>
-        <div class="batch-footer">
-          <span class="batch-preview-line">仅同步方案与网址，保留目标号备注名与分区</span>
-          <div class="section-actions">
-            <button type="button" class="btn btn-subtle btn-xs" id="btnCopyCancel">取消</button>
+        <div class="tool-panel-card">
+          <div class="tool-panel-head">
+            <span class="tool-panel-title">复制配置到其他账号</span>
+            <button type="button" class="btn btn-subtle btn-xs" id="btnCopyCancel">收起</button>
+          </div>
+          <div class="tool-field">
+            <span class="tool-field-label">复制方式</span>
+            <select id="copyConfigMode" class="select-control">
+              <option value="appendActivePreset">仅复制当前方案（追加为新方案）</option>
+              <option value="overwriteAll">全量覆盖目标整套配置</option>
+            </select>
+          </div>
+          <div class="tool-field">
+            <div class="tool-field-head">
+              <span class="tool-field-label">目标账号</span>
+              <label class="copy-select-all">
+                <input type="checkbox" id="copySelectAll">
+                <span>全选其他号</span>
+              </label>
+            </div>
+            <div class="copy-target-list" id="copyTargetList"></div>
+          </div>
+          <div class="tool-panel-footer">
+            <span class="batch-preview-line">仅复制方案与网址，保留备注名与分区</span>
             <button type="button" class="btn btn-primary btn-xs" id="btnCopyApply">确认复制</button>
           </div>
         </div>
       </div>
 
       <div class="drawer-tool-panel hidden" id="drawerIOPanel">
-        <div class="batch-row">
-          <button type="button" class="btn btn-primary-soft btn-xs" id="btnDrawerExportJson">下载单号 .json</button>
-          <button type="button" class="btn btn-subtle btn-xs" id="btnDrawerCopyJson">复制 JSON</button>
-          <button type="button" class="btn btn-subtle btn-xs" id="btnDrawerPickImportFile">读取 .json / .zip</button>
-          <input type="file" id="drawerImportFileInput" accept=".json,.zip" class="hidden">
-        </div>
-        <div class="batch-row hidden" id="drawerImportPickRow">
-          <span class="drawer-subbar-hint">选择备份中的账号：</span>
-          <select id="drawerImportProfileSelect" class="select-control flex-1"></select>
-        </div>
-        <textarea id="drawerIOJsonText" class="textarea-control mono" rows="6" placeholder="此处显示当前单号标准 JSON，或粘贴/读取待导入的配置 JSON"></textarea>
-        <div class="batch-footer">
-          <span class="batch-preview-line">与 Chrome 单扩展导出/导入格式 100% 互通</span>
-          <div class="section-actions">
-            <button type="button" class="btn btn-subtle btn-xs" id="btnDrawerIOCancel">关闭</button>
+        <div class="tool-panel-card">
+          <div class="tool-panel-head">
+            <span class="tool-panel-title">单号配置导入 / 导出</span>
+            <div class="section-actions">
+              <button type="button" class="btn btn-primary-soft btn-xs" id="btnDrawerExportJson">导出单号 .json</button>
+              <button type="button" class="btn btn-subtle btn-xs" id="btnDrawerCopyJson">复制 JSON</button>
+              <button type="button" class="btn btn-subtle btn-xs" id="btnDrawerIOCancel">收起</button>
+            </div>
+          </div>
+          <div class="tool-divider"></div>
+          <div class="tool-field">
+            <div class="tool-field-head">
+              <span class="tool-field-label">导入配置（与单扩展 JSON 互通）</span>
+              <button type="button" class="btn btn-subtle btn-xs" id="btnDrawerPickImportFile">选择 .json / .zip 文件</button>
+              <input type="file" id="drawerImportFileInput" accept=".json,.zip" class="hidden">
+            </div>
+            <div class="batch-row hidden" id="drawerImportPickRow">
+              <span class="drawer-subbar-hint">备份中账号：</span>
+              <select id="drawerImportProfileSelect" class="select-control flex-1"></select>
+            </div>
+            <textarea id="drawerIOJsonText" class="textarea-control mono" rows="6" placeholder="此处显示当前单号标准 JSON，或粘贴/读取待导入的配置 JSON"></textarea>
+          </div>
+          <div class="tool-panel-footer">
+            <span class="batch-preview-line">导入仅覆盖方案与网址，保留备注名与分区</span>
             <button type="button" class="btn btn-primary btn-xs" id="btnDrawerImportApply">覆盖导入到此号</button>
           </div>
         </div>

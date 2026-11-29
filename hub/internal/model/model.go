@@ -232,6 +232,13 @@ type ExportZipResult struct {
 	ProfileCount int    `json:"profileCount"`
 }
 
+type SaveExportResult struct {
+	Canceled     bool   `json:"canceled"`
+	SavedPath    string `json:"savedPath"`
+	FileName     string `json:"fileName"`
+	ProfileCount int    `json:"profileCount"`
+}
+
 type BackupProfileEntry struct {
 	UID       string    `json:"uid"`
 	Alias     string    `json:"alias"`

@@ -1592,6 +1592,9 @@ function renderDrawer() {
   els.drawerDot.style.background = profile.color;
   els.drawerAlias.textContent = profile.alias;
 
+  els.btnDrawerCopyConfig.classList.toggle('is-active', Boolean(state.showCopyPanel));
+  els.btnDrawerIO.classList.toggle('is-active', Boolean(state.showIOPanel));
+
   els.drawerCopyPanel.classList.toggle('hidden', !state.showCopyPanel);
   if (state.showCopyPanel) {
     renderDrawerCopyPanel(profile);
@@ -1864,10 +1867,9 @@ function bindEvents() {
 
   els.btnExportAllZip.addEventListener('click', () => {
     runBusyAction(els.btnExportAllZip, async () => {
-      const res = await callHub('ExportAllProfilesZip');
-      const blob = base64ToBlob(res.base64Data, 'application/zip');
-      downloadBlob(blob, res.fileName || 'tiler-hub-backup.zip');
-      showToast(`已导出 ${res.profileCount} 个在线 Profile 配置包`);
+      const res = await callHub('ExportAllProfilesZipToFile');
+      if (res?.canceled) return;
+      showToast(`已导出 ${res.profileCount} 个 Profile 到 ${res.fileName}`);
     });
   });
 
@@ -2075,10 +2077,11 @@ function bindEvents() {
   els.btnDrawerExportJson.addEventListener('click', () => {
     const profile = getDrawerProfile();
     if (!profile) return;
-    const jsonText = JSON.stringify(profile.workspace, null, 2);
-    const blob = new Blob([jsonText], { type: 'application/json' });
-    downloadBlob(blob, `${sanitizeFileName(profile.alias, 'profile')}-config.json`);
-    showToast(`已导出「${profile.alias}」标准配置文件`);
+    runBusyAction(els.btnDrawerExportJson, async () => {
+      const res = await callHub('ExportProfileJSONToFile', profile.uid);
+      if (res?.canceled) return;
+      showToast(`已导出「${profile.alias}」到 ${res.fileName}`);
+    });
   });
   els.btnDrawerCopyJson.addEventListener('click', async () => {
     const profile = getDrawerProfile();

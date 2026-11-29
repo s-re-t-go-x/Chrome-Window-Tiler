@@ -7,6 +7,7 @@ import (
 	"encoding/base64"
 	"encoding/json"
 	"io"
+	"os"
 	"path/filepath"
 	"strings"
 	"sync"
@@ -17,6 +18,7 @@ import (
 	"chrome-window-tiler-hub/internal/relay"
 	"chrome-window-tiler-hub/internal/store"
 
+	"github.com/egoist/mygo"
 	"golang.org/x/net/websocket"
 )
 
@@ -670,5 +672,66 @@ func TestHubServiceImportProfileWorkspaceJSON(t *testing.T) {
 	pImp, _ := srv.GetProfile("p-imp")
 	if pImp.HubMeta.Alias != "导入号" || pImp.HubMeta.Placements["ind-old"].Zone.Name != "原区" {
 		t.Fatalf("expected HUB_META untouched on import, got %+v", pImp.HubMeta)
+	}
+}
+
+func TestHubServiceSaveDialogExports(t *testing.T) {
+	svc, srv, addr := setupTestHubService(t)
+
+	ws1 := model.Workspace{
+		Version:        2,
+		ActivePresetID: "pr1",
+		Presets: []model.Preset{{
+			ID:               "pr1",
+			Name:             "保存方案",
+			IndependentSlots: []model.Slot{{ID: "s1", Name: "A", URL: "https://a.com", Selected: model.BoolPtr(true)}},
+		}},
+	}
+	connectMockExt(t, srv, addr, "p-save", ws1, model.HubMeta{Alias: "主号", Placements: map[string]model.CarrierPlacement{}}, nil)
+
+	tmpDir := t.TempDir()
+
+	// 1. Cancel case
+	svc.app.saveDialogFn = func(_ mygo.SaveDialogOptions) (string, error) {
+		return "", mygo.ErrCanceled
+	}
+	resCancel, err := svc.ExportAllProfilesZipToFile()
+	if err != nil || !resCancel.Canceled {
+		t.Fatalf("expected canceled result without error, got %+v, err=%v", resCancel, err)
+	}
+
+	// 2. ZIP save to path (without .zip ext -> auto-appended)
+	zipTarget := filepath.Join(tmpDir, "all-backup")
+	svc.app.saveDialogFn = func(_ mygo.SaveDialogOptions) (string, error) {
+		return zipTarget, nil
+	}
+	resZip, err := svc.ExportAllProfilesZipToFile()
+	if err != nil || resZip.Canceled || resZip.FileName != "all-backup.zip" || resZip.ProfileCount != 1 {
+		t.Fatalf("unexpected ZIP save result: %+v, err=%v", resZip, err)
+	}
+	rawZip, err := os.ReadFile(resZip.SavedPath)
+	if err != nil {
+		t.Fatalf("read saved zip: %v", err)
+	}
+	if _, err := zip.NewReader(bytes.NewReader(rawZip), int64(len(rawZip))); err != nil {
+		t.Fatalf("saved file is not a valid zip: %v", err)
+	}
+
+	// 3. Single JSON save to path
+	jsonTarget := filepath.Join(tmpDir, "single.json")
+	svc.app.saveDialogFn = func(_ mygo.SaveDialogOptions) (string, error) {
+		return jsonTarget, nil
+	}
+	resJSON, err := svc.ExportProfileJSONToFile("p-save")
+	if err != nil || resJSON.Canceled || resJSON.SavedPath != jsonTarget {
+		t.Fatalf("unexpected JSON save result: %+v, err=%v", resJSON, err)
+	}
+	rawJSON, err := os.ReadFile(jsonTarget)
+	if err != nil {
+		t.Fatalf("read saved json: %v", err)
+	}
+	var parsed model.Workspace
+	if err := json.Unmarshal(rawJSON, &parsed); err != nil || len(parsed.Presets) != 1 || parsed.Presets[0].Name != "保存方案" {
+		t.Fatalf("unexpected saved JSON contents: %s", string(rawJSON))
 	}
 }
