@@ -282,8 +282,9 @@ html, body {
 }
 
 .profile-alias-input {
-  flex: 1;
-  min-width: 0;
+  flex: 0 1 auto;
+  min-width: 44px;
+  max-width: 100%;
   border: 1px solid transparent;
   background: transparent;
   color: var(--text);
@@ -292,10 +293,18 @@ html, body {
   padding: 2px 5px;
   border-radius: 5px;
 }
+.profile-alias-input:hover {
+  border-color: var(--border);
+}
 .profile-alias-input:focus {
   outline: none;
   border-color: var(--primary);
   background: var(--surface-subtle);
+}
+
+.profile-title-spacer {
+  flex: 1;
+  min-width: 12px;
 }
 
 .profile-ctrl-row {

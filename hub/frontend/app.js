@@ -416,6 +416,17 @@ function renderProfiles() {
     aliasIn.className = 'profile-alias-input';
     aliasIn.value = p.alias;
     aliasIn.title = '修改该 Profile 备注名（保存在各自浏览器扩展中）';
+    const syncAliasWidth = () => {
+      const text = String(aliasIn.value || '');
+      let units = 0;
+      for (const ch of text) {
+        units += ch.charCodeAt(0) > 0xff ? 1.9 : 1;
+      }
+      const widthCh = Math.max(4.5, Math.min(16, units + 1.4));
+      aliasIn.style.width = `${widthCh}ch`;
+    };
+    syncAliasWidth();
+    aliasIn.addEventListener('input', syncAliasWidth);
     aliasIn.addEventListener('change', async () => {
       try {
         const view = await callHub('RenameProfile', p.uid, aliasIn.value);
@@ -425,6 +436,9 @@ function renderProfiles() {
         renderProfiles();
       }
     });
+
+    const spacer = document.createElement('span');
+    spacer.className = 'profile-title-spacer';
 
     const preset = getActivePreset(p);
     const unitCount =
@@ -472,7 +486,7 @@ function renderProfiles() {
       }
     });
 
-    titleRow.append(dot, aliasIn, statusPill, focusBtn);
+    titleRow.append(dot, aliasIn, spacer, statusPill, focusBtn);
 
     const ctrlRow = document.createElement('div');
     ctrlRow.className = 'profile-ctrl-row';
@@ -884,11 +898,11 @@ function createBoundPill(unit) {
   if (boundPill.tagName === 'BUTTON') boundPill.type = 'button';
   boundPill.className = `unit-bound-pill${unit.bound ? ' is-bound' : ''}`;
   boundPill.textContent = unit.bound ? '● 已开' : '未开';
-  boundPill.title = unit.bound ? '已打开（点击激活对应标签页）' : '当前未绑定打开的标签页';
+  boundPill.title = unit.bound ? '已打开（点击前置对应窗口，不切换当前分页）' : '当前未绑定打开的标签页';
   if (unit.bound && unit.firstTabId) {
     boundPill.addEventListener('click', (e) => {
       e.stopPropagation();
-      callHub('FocusTab', unit.profileUid, unit.firstTabId).catch((err) => {
+      callHub('FocusCarrierWindow', unit.profileUid, unit.firstTabId).catch((err) => {
         showToast(err?.message || String(err), true);
       });
     });

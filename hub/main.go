@@ -1666,7 +1666,20 @@ func (s HubService) NavigateSlot(uid string, slot model.Slot) error {
 func (s HubService) FocusTab(uid string, tabID int) error {
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
-	res, err := s.app.relay.SendCommand(ctx, uid, "FOCUS_TAB", map[string]any{"tabId": tabID})
+	res, err := s.app.relay.SendCommand(ctx, uid, "FOCUS_TAB", map[string]any{"tabId": tabID, "activateTab": true})
+	if err != nil {
+		return err
+	}
+	if !res.OK {
+		return errors.New(res.Error)
+	}
+	return nil
+}
+
+func (s HubService) FocusCarrierWindow(uid string, tabID int) error {
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	res, err := s.app.relay.SendCommand(ctx, uid, "FOCUS_TAB", map[string]any{"tabId": tabID, "activateTab": false})
 	if err != nil {
 		return err
 	}
