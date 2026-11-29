@@ -7,6 +7,7 @@ const state = {
   drawerProfileUid: null,
   showBatchBox: false,
   dragUnit: null, // { unitId, sourceZoneId }
+  dragProfileUid: null,
   busy: false
 };
 
@@ -120,6 +121,7 @@ function attachHandleDrag(card, handle, onDragStart) {
     card.draggable = false;
     card.classList.remove('dragging');
     state.dragUnit = null;
+    state.dragProfileUid = null;
     document.querySelectorAll('.drop-before, .drop-after, .drag-over').forEach((el) => {
       el.classList.remove('drop-before', 'drop-after', 'drag-over');
     });
@@ -353,6 +355,57 @@ function renderProfiles() {
 
     const titleRow = document.createElement('div');
     titleRow.className = 'profile-title-row';
+
+    if (all.length >= 2) {
+      const handle = document.createElement('span');
+      handle.className = 'drag-handle';
+      handle.title = '拖拽调整 Profile 顺序（同步调整同区多号排版顺序）';
+      handle.appendChild(createGripIcon());
+      attachHandleDrag(card, handle, (e) => {
+        state.dragProfileUid = p.uid;
+        e.dataTransfer.effectAllowed = 'move';
+        e.dataTransfer.setData('text/plain', p.uid);
+      });
+      titleRow.appendChild(handle);
+
+      card.addEventListener('dragover', (e) => {
+        if (!state.dragProfileUid || state.dragProfileUid === p.uid) return;
+        e.preventDefault();
+        const rect = card.getBoundingClientRect();
+        const isBefore = e.clientY < rect.top + rect.height / 2;
+        card.classList.toggle('drop-before', isBefore);
+        card.classList.toggle('drop-after', !isBefore);
+      });
+      card.addEventListener('dragleave', (e) => {
+        if (!card.contains(e.relatedTarget)) {
+          card.classList.remove('drop-before', 'drop-after');
+        }
+      });
+      card.addEventListener('drop', async (e) => {
+        if (!state.dragProfileUid) return;
+        e.preventDefault();
+        e.stopPropagation();
+        const isBefore = card.classList.contains('drop-before');
+        card.classList.remove('drop-before', 'drop-after');
+
+        const draggedUid = state.dragProfileUid;
+        if (draggedUid === p.uid) return;
+
+        const uids = all.map((item) => item.uid).filter((id) => id !== draggedUid);
+        const targetIdx = uids.indexOf(p.uid);
+        const insertIdx = isBefore ? Math.max(0, targetIdx) : targetIdx + 1;
+        uids.splice(insertIdx, 0, draggedUid);
+
+        try {
+          const view = await callHub('ReorderProfiles', uids);
+          applyIncomingView(view);
+          showToast('已更新 Profile 顺序并同步同区排序');
+        } catch (err) {
+          showToast(err?.message || String(err), true);
+          renderProfiles();
+        }
+      });
+    }
 
     const dot = document.createElement('span');
     dot.className = 'color-dot';

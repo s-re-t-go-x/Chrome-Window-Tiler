@@ -47,6 +47,9 @@ type HubApp struct {
 	draftZones []model.LayoutZone
 	draftSeq   int
 
+	profileOrderMu sync.Mutex
+	profileOrder   []string
+
 	winMu   sync.Mutex
 	mainWin *mygo.Window
 	iconPNG []byte
@@ -248,17 +251,82 @@ func (a *HubApp) draftZonesSnapshot() []model.LayoutZone {
 	return out
 }
 
-func (a *HubApp) addDraftZone() model.LayoutZone {
+func (a *HubApp) addDraftZone(existing []model.ZoneProjection) model.LayoutZone {
 	a.draftMu.Lock()
 	defer a.draftMu.Unlock()
 	a.draftSeq++
-	rule := model.DefaultDraftZoneRule()
+
+	usedNames := make(map[string]bool, len(existing)+len(a.draftZones))
+	existingRules := make([]model.ZoneRule, 0, len(existing)+len(a.draftZones))
+	for _, zp := range existing {
+		if n := strings.TrimSpace(zp.Zone.Name); n != "" {
+			usedNames[n] = true
+		}
+		if dn := strings.TrimSpace(zp.Zone.DisplayName); dn != "" {
+			usedNames[dn] = true
+		}
+		existingRules = append(existingRules, zp.Zone.Rule())
+	}
+	for _, dz := range a.draftZones {
+		if n := strings.TrimSpace(dz.Name); n != "" {
+			usedNames[n] = true
+		}
+		if dn := strings.TrimSpace(dz.DisplayName); dn != "" {
+			usedNames[dn] = true
+		}
+		existingRules = append(existingRules, dz.Rule())
+	}
+
+	nameIdx := 1
+	for usedNames[fmt.Sprintf("新建区 %d", nameIdx)] {
+		nameIdx++
+	}
+	name := fmt.Sprintf("新建区 %d", nameIdx)
+
+	candidates := []model.ZoneRule{
+		model.DefaultDraftZoneRule(),
+		{
+			Anchor:   model.ZoneAnchor{Type: "monitorArea", DisplayIndex: 0, AreaPreset: "full"},
+			Strategy: model.ZoneStrategy{Type: "grid", Cols: 2, Rows: 2, Gap: 0},
+		},
+		{
+			Anchor:   model.ZoneAnchor{Type: "monitorArea", DisplayIndex: 0, AreaPreset: "full"},
+			Strategy: model.ZoneStrategy{Type: "grid", Cols: 2, Rows: 1, Gap: 0},
+		},
+		{
+			Anchor:   model.ZoneAnchor{Type: "monitorArea", DisplayIndex: 0, AreaPreset: "full"},
+			Strategy: model.ZoneStrategy{Type: "tile", Gap: 0, WrapMode: "anchor"},
+		},
+		{
+			Anchor:   model.ZoneAnchor{Type: "monitorArea", DisplayIndex: 0, AreaPreset: "full"},
+			Strategy: model.ZoneStrategy{Type: "cascade", OffsetX: 28, OffsetY: 28},
+		},
+	}
+
+	chosen := model.NormalizeZoneRule(candidates[0])
+	chosen.Name = name
+	for _, cand := range candidates {
+		c := model.NormalizeZoneRule(cand)
+		c.Name = name
+		conflict := false
+		for _, er := range existingRules {
+			if model.ZoneRulesEquivalent(er, c) {
+				conflict = true
+				break
+			}
+		}
+		if !conflict {
+			chosen = c
+			break
+		}
+	}
+
 	dz := model.LayoutZone{
 		ID:          fmt.Sprintf("draft-%d", a.draftSeq),
-		Name:        rule.Name,
-		DisplayName: model.DefaultDisplayNameForRule(rule),
-		Anchor:      rule.Anchor,
-		Strategy:    rule.Strategy,
+		Name:        chosen.Name,
+		DisplayName: chosen.Name,
+		Anchor:      chosen.Anchor,
+		Strategy:    chosen.Strategy,
 	}
 	a.draftZones = append(a.draftZones, dz)
 	return dz
@@ -303,15 +371,62 @@ func (a *HubApp) hasFollowActiveZone() bool {
 	return false
 }
 
-func (a *HubApp) currentPlan(onlyZoneID string) (model.HubSettings, []model.LiveProfile, []model.DisplayInfo, coordinator.PlanResult) {
-	settings := a.store.Snapshot()
-	profiles := a.relay.ProfilesSnapshot()
+func (a *HubApp) sortProfilesByOrder(profiles []model.LiveProfile) {
+	a.profileOrderMu.Lock()
+	rank := make(map[string]int, len(a.profileOrder))
+	for i, uid := range a.profileOrder {
+		rank[uid] = i
+	}
+	a.profileOrderMu.Unlock()
+
 	sort.SliceStable(profiles, func(i, j int) bool {
+		ri, okI := rank[profiles[i].UID]
+		rj, okJ := rank[profiles[j].UID]
+		if okI && okJ && ri != rj {
+			return ri < rj
+		}
+		if okI != okJ {
+			return okI
+		}
 		if profiles[i].ConnectedAt != profiles[j].ConnectedAt {
 			return profiles[i].ConnectedAt < profiles[j].ConnectedAt
 		}
 		return profiles[i].UID < profiles[j].UID
 	})
+}
+
+func (a *HubApp) setProfileOrder(requested []string, currentProfiles []model.LiveProfile) map[string]int {
+	seen := make(map[string]bool, len(requested)+len(currentProfiles))
+	next := make([]string, 0, len(requested)+len(currentProfiles))
+	for _, uid := range requested {
+		if uid == "" || seen[uid] {
+			continue
+		}
+		seen[uid] = true
+		next = append(next, uid)
+	}
+	for _, p := range currentProfiles {
+		if !seen[p.UID] {
+			seen[p.UID] = true
+			next = append(next, p.UID)
+		}
+	}
+
+	a.profileOrderMu.Lock()
+	a.profileOrder = next
+	a.profileOrderMu.Unlock()
+
+	rank := make(map[string]int, len(next))
+	for i, uid := range next {
+		rank[uid] = i
+	}
+	return rank
+}
+
+func (a *HubApp) currentPlan(onlyZoneID string) (model.HubSettings, []model.LiveProfile, []model.DisplayInfo, coordinator.PlanResult) {
+	settings := a.store.Snapshot()
+	profiles := a.relay.ProfilesSnapshot()
+	a.sortProfilesByOrder(profiles)
 	displays, _ := a.displaysSnapshot()
 	plan := coordinator.PlanZones(settings, profiles, a.draftZonesSnapshot(), displays, onlyZoneID)
 	return settings, profiles, displays, plan
@@ -320,12 +435,7 @@ func (a *HubApp) currentPlan(onlyZoneID string) (model.HubSettings, []model.Live
 func (a *HubApp) buildStateView() model.HubStateView {
 	settings := a.store.Snapshot()
 	profiles := a.relay.ProfilesSnapshot()
-	sort.SliceStable(profiles, func(i, j int) bool {
-		if profiles[i].ConnectedAt != profiles[j].ConnectedAt {
-			return profiles[i].ConnectedAt < profiles[j].ConnectedAt
-		}
-		return profiles[i].UID < profiles[j].UID
-	})
+	a.sortProfilesByOrder(profiles)
 
 	displays, displaySource := a.displaysSnapshot()
 	plan := coordinator.PlanZones(settings, profiles, a.draftZonesSnapshot(), displays, "")
@@ -993,10 +1103,72 @@ func (a *HubApp) applyProfileBatches(batches map[string]*profilePatchBatch) (int
 }
 
 func (s HubService) CreateDraftZone() model.HubStateView {
-	s.app.addDraftZone()
+	_, _, _, plan := s.app.currentPlan("")
+	s.app.addDraftZone(plan.ZoneProjections)
 	view := s.app.buildStateView()
 	_ = stateEvent.Broadcast(view)
 	return view
+}
+
+func (s HubService) ReorderProfiles(profileUIDs []string) (model.HubStateView, error) {
+	_, profiles, _, plan := s.app.currentPlan("")
+	rankByUID := s.app.setProfileOrder(profileUIDs, profiles)
+
+	batches := make(map[string]*profilePatchBatch)
+	for _, zp := range plan.ZoneProjections {
+		if strings.HasPrefix(zp.Zone.ID, "draft-") || len(zp.Units) < 2 {
+			continue
+		}
+		distinct := make(map[string]bool)
+		for _, u := range zp.Units {
+			distinct[u.ProfileUID] = true
+		}
+		if len(distinct) < 2 {
+			continue
+		}
+
+		reordered := make([]model.WindowUnit, len(zp.Units))
+		copy(reordered, zp.Units)
+		sort.SliceStable(reordered, func(i, j int) bool {
+			ri, okI := rankByUID[reordered[i].ProfileUID]
+			rj, okJ := rankByUID[reordered[j].ProfileUID]
+			if okI != okJ {
+				return okI
+			}
+			return ri < rj
+		})
+
+		zoneRule := model.NormalizeZoneRule(zp.Zone.Rule())
+		for idx, u := range reordered {
+			b := batches[u.ProfileUID]
+			if b == nil {
+				b = &profilePatchBatch{placements: make(map[string]model.CarrierPlacement)}
+				batches[u.ProfileUID] = b
+			}
+			rCopy := zoneRule
+			var ff *model.Rect
+			if zoneRule.Strategy.Type == "freeform" && u.FreeformRect != nil {
+				cp := *u.FreeformRect
+				ff = &cp
+			}
+			b.placements[u.CarrierKey] = model.CarrierPlacement{
+				Zone:         &rCopy,
+				ZoneOrder:    idx,
+				FreeformRect: ff,
+			}
+		}
+	}
+
+	var errs []string
+	if len(batches) > 0 {
+		_, errs = s.app.applyProfileBatches(batches)
+	}
+	view := s.app.buildStateView()
+	_ = stateEvent.Broadcast(view)
+	if len(errs) > 0 {
+		return view, fmt.Errorf("部分账号顺序同步失败（扩展未确认）: %s", joinErrors(errs))
+	}
+	return view, nil
 }
 
 func (s HubService) UpdateZoneRule(zoneKey string, rule model.ZoneRule) (model.ZoneMutationResult, error) {

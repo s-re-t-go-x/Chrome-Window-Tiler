@@ -187,6 +187,86 @@ func TestInheritanceUnselectedPreservationAndDraftZones(t *testing.T) {
 	}
 }
 
+func TestFollowActiveInheritanceAndOrderPriority(t *testing.T) {
+	displays := []model.DisplayInfo{
+		{
+			ID:       1,
+			Label:    "主屏",
+			Primary:  true,
+			Bounds:   model.Rect{Left: 0, Top: 0, Width: 1920, Height: 1080},
+			WorkArea: model.Rect{Left: 0, Top: 0, Width: 1920, Height: 1040},
+		},
+	}
+
+	profiles := []model.LiveProfile{
+		{
+			UID:   "p-grp-first",
+			Alias: "号1",
+			Workspace: model.Workspace{
+				Version:        2,
+				ActivePresetID: "pr1",
+				Options:        model.LayoutOptions{Gap: 4, WrapMode: "screenLeft", OrderPriority: "groupsFirst"},
+				Presets: []model.Preset{{
+					ID:         "pr1",
+					AnchorMode: "followActive",
+					IndependentSlots: []model.Slot{
+						{ID: "z_ind", Name: "独立1", URL: "https://a.com", Selected: model.BoolPtr(true)},
+						{ID: "a_ind", Name: "独立2", URL: "https://b.com", Selected: model.BoolPtr(true)},
+					},
+					Groups: []model.Group{
+						{ID: "g1", Name: "组1", Selected: true, Slots: []model.Slot{{ID: "gs1", URL: "https://g.com"}}},
+					},
+				}},
+			},
+		},
+		{
+			UID:   "p-ind-first",
+			Alias: "号2",
+			Workspace: model.Workspace{
+				Version:        2,
+				ActivePresetID: "pr2",
+				Options:        model.LayoutOptions{Gap: 4, WrapMode: "screenLeft", OrderPriority: "independentFirst"},
+				Presets: []model.Preset{{
+					ID:         "pr2",
+					AnchorMode: "followActive",
+					IndependentSlots: []model.Slot{
+						{ID: "i1", Name: "独立A", URL: "https://a.com", Selected: model.BoolPtr(true)},
+					},
+					Groups: []model.Group{
+						{ID: "g2", Name: "组2", Selected: true, Slots: []model.Slot{{ID: "gs2", URL: "https://g2.com"}}},
+					},
+				}},
+			},
+		},
+	}
+
+	projs, _ := ProjectWindowUnits(profiles, nil, displays)
+	if len(projs) != 1 {
+		t.Fatalf("expected 1 inherited followActive+tile zone, got %d", len(projs))
+	}
+	z := projs[0].Zone
+	if z.Anchor.Type != "followActive" || z.Strategy.Type != "tile" || z.Strategy.Gap != 4 || z.Strategy.WrapMode != "screenLeft" {
+		t.Fatalf("expected followActive + tile(gap=4, screenLeft), got %+v", z)
+	}
+
+	// p-grp-first (grp-g1, ind-z_ind, ind-a_ind) followed by p-ind-first (ind-i1, grp-g2) without interleaving
+	want := []string{
+		"p-grp-first::grp-g1",
+		"p-grp-first::ind-z_ind",
+		"p-grp-first::ind-a_ind",
+		"p-ind-first::ind-i1",
+		"p-ind-first::grp-g2",
+	}
+	if len(projs[0].Units) != len(want) {
+		t.Fatalf("expected %d units, got %d", len(want), len(projs[0].Units))
+	}
+	for i, w := range want {
+		if projs[0].Units[i].ID != w {
+			t.Fatalf("unit[%d] = %s, want %s", i, projs[0].Units[i].ID, w)
+		}
+	}
+}
+
 func TestGridFixedCellZoneOrderKeepsRowTwoWhenProfileOneOffline(t *testing.T) {
 	displays := []model.DisplayInfo{
 		{

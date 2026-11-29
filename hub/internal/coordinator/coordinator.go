@@ -188,7 +188,17 @@ func inheritRuleForProfile(p model.LiveProfile, preset model.Preset) model.ZoneR
 			},
 		})
 	}
-	return model.DefaultDraftZoneRule()
+	return model.NormalizeZoneRule(model.ZoneRule{
+		Name: "",
+		Anchor: model.ZoneAnchor{
+			Type: "followActive",
+		},
+		Strategy: model.ZoneStrategy{
+			Type:     "tile",
+			Gap:      p.Workspace.Options.Gap,
+			WrapMode: p.Workspace.Options.WrapMode,
+		},
+	})
 }
 
 func ProjectWindowUnits(profiles []model.LiveProfile, draftZones []model.LayoutZone, displays []model.DisplayInfo) ([]model.ZoneProjection, []model.WindowUnit) {
@@ -205,7 +215,7 @@ func ProjectWindowUnits(profiles []model.LiveProfile, draftZones []model.LayoutZ
 	candidates := make([]unitCandidate, 0)
 	unassigned := make([]model.WindowUnit, 0)
 
-	for _, p := range profiles {
+	for pIdx, p := range profiles {
 		if p.Paused {
 			continue
 		}
@@ -215,6 +225,7 @@ func ProjectWindowUnits(profiles []model.LiveProfile, draftZones []model.LayoutZ
 			tabSet[id] = true
 		}
 		placements := p.HubMeta.Placements
+		inheritIdx := 0
 
 		collectUnit := func(carrierKey, kind, title, sub string, slots []model.Slot, selected bool) {
 			bound := false
@@ -255,12 +266,14 @@ func ProjectWindowUnits(profiles []model.LiveProfile, draftZones []model.LayoutZ
 			}
 
 			var rule model.ZoneRule
-			order := 100000
+			var order int
 			if hasPl && pl.Zone != nil {
 				rule = model.NormalizeZoneRule(*pl.Zone)
 				order = pl.ZoneOrder
 			} else {
 				rule = inheritRuleForProfile(p, preset)
+				order = 100000 + pIdx*1000 + inheritIdx
+				inheritIdx++
 			}
 			if rule.Strategy.Type != "freeform" {
 				unit.FreeformRect = nil
@@ -272,37 +285,49 @@ func ProjectWindowUnits(profiles []model.LiveProfile, draftZones []model.LayoutZ
 			})
 		}
 
-		for idx, slot := range preset.IndependentSlots {
-			title := strings.TrimSpace(slot.Name)
-			if title == "" {
-				title = labelForURL(slot.URL)
+		collectIndependent := func() {
+			for idx, slot := range preset.IndependentSlots {
+				title := strings.TrimSpace(slot.Name)
+				if title == "" {
+					title = labelForURL(slot.URL)
+				}
+				if title == "" {
+					title = fmt.Sprintf("独立窗口 %d", idx+1)
+				}
+				sub := strings.TrimSpace(slot.URL)
+				if sub == "" {
+					sub = "空白页"
+				}
+				collectUnit("ind-"+slot.ID, "independent", title, sub, []model.Slot{slot}, slot.IsSelected())
 			}
-			if title == "" {
-				title = fmt.Sprintf("独立窗口 %d", idx+1)
-			}
-			sub := strings.TrimSpace(slot.URL)
-			if sub == "" {
-				sub = "空白页"
-			}
-			collectUnit("ind-"+slot.ID, "independent", title, sub, []model.Slot{slot}, slot.IsSelected())
 		}
 
-		for _, g := range preset.Groups {
-			if len(g.Slots) == 0 {
-				continue
-			}
-			title := strings.TrimSpace(g.Name)
-			if title == "" {
-				title = "窗口组"
-			}
-			names := make([]string, 0, len(g.Slots))
-			for _, gs := range g.Slots {
-				if n := strings.TrimSpace(gs.Name); n != "" {
-					names = append(names, n)
+		collectGroups := func() {
+			for _, g := range preset.Groups {
+				if len(g.Slots) == 0 {
+					continue
 				}
+				title := strings.TrimSpace(g.Name)
+				if title == "" {
+					title = "窗口组"
+				}
+				names := make([]string, 0, len(g.Slots))
+				for _, gs := range g.Slots {
+					if n := strings.TrimSpace(gs.Name); n != "" {
+						names = append(names, n)
+					}
+				}
+				sub := strings.Join(names, " · ")
+				collectUnit("grp-"+g.ID, "group", title, sub, g.Slots, g.Selected)
 			}
-			sub := strings.Join(names, " · ")
-			collectUnit("grp-"+g.ID, "group", title, sub, g.Slots, g.Selected)
+		}
+
+		if p.Workspace.Options.OrderPriority == "independentFirst" {
+			collectIndependent()
+			collectGroups()
+		} else {
+			collectGroups()
+			collectIndependent()
 		}
 	}
 

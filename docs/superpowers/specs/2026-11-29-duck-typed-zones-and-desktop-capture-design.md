@@ -116,13 +116,13 @@ type ZoneMutationResult struct {
 2. 若 `pl.Zone != nil`：执行规则归一化后作为该窗口的 `ZoneRule`。
 3. **首次进 Hub 或无 `pl.Zone` 时的单向继承（含旧版未带 `pl.Zone` 的扩展）**：
    - 若扩展当前激活方案 `preset.AnchorMode == "lockedBounds"` 且 `IsValidBounds(preset.LockedAnchorBounds)`：推导为 `ZoneRule{ Name: "", Anchor: { Type: "fixedRect", FixedRect: *preset.LockedAnchorBounds }, Strategy: { Type: "tile", Gap: ws.Options.Gap, WrapMode: ws.Options.WrapMode } }`；
-   - 否则回落为默认规则：`ZoneRule{ Name: "", Anchor: { Type: "monitorArea", DisplayIndex: 0, AreaPreset: "full" }, Strategy: { Type: "grid", Cols: 3, Rows: 2, Gap: 0 } }`。
-   - 上述推导出的规则仅在内存中参与聚合与执行，不主动写回扩展，直到用户通过捕获、改规则、拖拽或合区操作写入 `HUB_META`。
+   - 否则（单扩展默认 `followActive` 模式）：推导为 `ZoneRule{ Name: "", Anchor: { Type: "followActive" }, Strategy: { Type: "tile", Gap: ws.Options.Gap, WrapMode: ws.Options.WrapMode } }`；
+   - 继承出的窗口默认 `ZoneOrder` 遵循单扩展 `ws.Options.OrderPriority`（`groupsFirst` / `independentFirst`）及列表顺序分段递增（`100000 + pIdx*1000 + idx`），不主动写回扩展，直到用户通过捕获、改规则、拖拽或合区操作写入 `HUB_META`。
 
 ### 4.4 内存草稿区（`draftZones`）
 
-- 点击顶栏 **「+ 新建排版区」** 时，在 Hub 进程内存中创建一条 `draftZone`（默认 `monitorArea(0, full) + grid(3×2)`，可展开规则面板修改参数，或拖入窗口）。
-- 一旦有任意在线窗口被拖入或分配进该草稿区，该窗口的 `HUB_META` 会写入该草稿区的 `ZoneRule`，Hub 随即从 `draftZones` 中移除该草稿（若新生成的区因已有等价区而自动合入，也同样移除草稿）。
+- 点击顶栏 **「+ 新建排版区」** 时，在 Hub 进程内存中创建一条 `draftZone`（自动赋予唯一非空名 `新建区 N` 并避开当前已有在线区等价规则的候选默认模板，保证拖入窗口后不会瞬间与既有区合并弹回）。
+- 一旦有任意在线窗口被拖入或分配进该草稿区，该窗口的 `HUB_META` 会写入该草稿区的 `ZoneRule`，Hub 随即从 `draftZones` 中移除该草稿。
 - 若关闭 Hub 时草稿区仍为 0 窗口，自然丢弃，不留空区垃圾。
 
 ---
@@ -332,7 +332,8 @@ type ZoneMutationResult struct {
 | 方法 | 行为说明 |
 |---|---|
 | `CaptureDesktopLayout() (model.GlobalActionResult, error)` | 在采集前先从当前在线非暂停区提取只读规则快照 `existingOnlineRules`；向所有在线且 `!Paused` Profile 并发下发 `CAPTURE_DESKTOP_BOUNDS`，按号调用 `InferProfileLayout` 并并发通过 `SAVE_PROFILE_STATE`（携带 `expectedActivePresetId` + `placementsPatch`，不传 `workspace`）仅局部写回相关窗口的 `HUB_META`，刷新本地镜像并广播最新 `HubStateView`。汇总返回捕获号数、窗口数、忽略的未在方案中临时窗口数，以及因方案切换被跳过的 Profile（如有）。 |
-| `CreateDraftZone() model.HubStateView` | 在 Hub 内存中新建一个默认草稿区并广播状态。 |
+| `CreateDraftZone() model.HubStateView` | 在 Hub 内存中新建一个带唯一非空默认名且不与既有在线区冲突的草稿区并广播状态。 |
+| `ReorderProfiles(profileUIDs []string) (model.HubStateView, error)` | 更新内存中的左侧 Profile 展示顺序，并同步将所有包含 `>= 2` 个不同 Profile 的非草稿排版区按最新 Profile 顺序重排其 `ZoneOrder`（保持各号自身窗口的相对顺序不变，单号独占区不改写），通过 `placementsPatch` 写回相关在线 Profile 后广播视图。 |
 | `UpdateZoneRule(zoneKey string, rule model.ZoneRule) (model.ZoneMutationResult, error)` | **过期键校验**：若当前快照中已不存在 `zoneKey`，先广播最新视图并返回明确错误（`"目标排版区已变化，请刷新后重试"`）。**拦截非法切入**：`freeform` 仅能由 `CaptureDesktopLayout` 产生；若目标区当前不是 `freeform`（含草稿区），而请求把 `rule.Strategy.Type` 设为 `"freeform"`，直接返回错误拒绝。若目标区当前已是 `freeform` 且请求保持 `freeform`（例如改区名或切换目标显示器 `DisplayIndex`），允许更新并保留各窗口自身的 `FreeformRect`；若从 `freeform` 切走为其他策略，则更新规则同时将涉及窗口的 `FreeformRect` 置为 `nil`。通过 `placementsPatch` 将统一后的规范规则写回该区内所有在线且 `!Paused` 窗口的 `HUB_META`（收敛任何 `±8px` 漂移）；广播视图并返回 `ZoneMutationResult{ State, ActiveZoneKey }`（携带重算后的最新 `zoneKey`）。 |
 | `MergeZoneInto(sourceZoneKey, targetZoneKey string) (model.ZoneMutationResult, error)` | 校验源区与目标区均存在（支持目标是草稿区或在线区；若任一已不存在则广播最新视图并返回错误）。将源区内所有窗口改写为目标区统一规则，`ZoneOrder` 接续在目标区当前末尾序号之后：**若目标区为 `freeform`**，对源窗口中尚无 `FreeformRect` 但当前已有计划 `Rect` 的窗口，将其当前计划矩形按目标显示器 `workArea` 计算相对偏移（并按 §6 第 1 条钳制）后固化为该窗口的 `FreeformRect`（避免普通区窗口并入 `freeform` 后全部退化成 `+28px` 阶梯重叠）；若目标区非 `freeform`，则清空源窗口 `FreeformRect`。通过 `placementsPatch` 并发写回涉及 Profile（如目标为草稿区则消耗掉该草稿），广播视图并返回 `ZoneMutationResult{ State, ActiveZoneKey }`。 |
 | `DeleteZone(zoneKey string) (model.HubStateView, error)` | 若为草稿区直接移除；若为在线区（含未显式写回 `HUB_META` 的内存继承区），通过 `selectionPatch` + `expectedActivePresetId` 将区内所有在线窗口的 `WORKSPACE.selected` 置为 `false`（移入「不参与排版」），**保留其 `HUB_META` 中的区规则与 `FreeformRect`**，落盘后广播视图。 |
@@ -355,7 +356,9 @@ type ZoneMutationResult struct {
      - 空间基准仅保留目标显示器选择（隐藏 `monitorArea / fixedRect / followActive` 切换与 `AreaPreset` 控件，避免语义冲突）；
      - 策略参数区展示只读摘要（如 `已记录 N 个独立窗口坐标 · 切换上方策略可覆盖重排`）；
      - 删除/移出区按钮在任意区均可用（不再强制“至少保留一个排版区”）。
-4. **语义文案修正**：
+4. **左侧 Profile 拖拽排序**：
+   - 当在线 Profile 数 `>= 2` 时，左侧「在线 Profile 汇总」卡片支持手柄拖拽排序，松手后调用 `ReorderProfiles` 同步刷新左栏展示顺序及所有多号共享排版区内的号间顺序。
+5. **语义文案修正**：
    - 右栏预览卡片标题由「只读布局预览」改为 **「目标排版预览」**。
    - 「不参与排版」空状态文案、移出按钮提示及删除区确认提示同步说明：**移入「不参与排版」或删除区会同步取消单扩展中的勾选状态，但会保留原区规则与自由坐标以便重新勾选恢复**。
 

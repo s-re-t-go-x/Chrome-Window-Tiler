@@ -196,6 +196,18 @@ html, body {
   box-shadow: 0 0 0 1px var(--primary-border);
 }
 
+.profile-card.dragging {
+  opacity: 0.45;
+}
+
+.profile-card.drop-before {
+  box-shadow: 0 -2px 0 0 var(--primary);
+}
+
+.profile-card.drop-after {
+  box-shadow: 0 2px 0 0 var(--primary);
+}
+
 .profile-card.is-disconnected {
   border-style: dashed;
   border-color: var(--border-strong);
