@@ -880,15 +880,15 @@ function bindUnitDropHandlers(el, unit, currentZoneId, currentZoneUnits, isGrid)
 }
 
 function createBoundPill(unit) {
-  const boundPill = document.createElement(unit.bound && unit.firstTabID ? 'button' : 'span');
+  const boundPill = document.createElement(unit.bound && unit.firstTabId ? 'button' : 'span');
   if (boundPill.tagName === 'BUTTON') boundPill.type = 'button';
   boundPill.className = `unit-bound-pill${unit.bound ? ' is-bound' : ''}`;
   boundPill.textContent = unit.bound ? '● 已开' : '未开';
   boundPill.title = unit.bound ? '已打开（点击激活对应标签页）' : '当前未绑定打开的标签页';
-  if (unit.bound && unit.firstTabID) {
+  if (unit.bound && unit.firstTabId) {
     boundPill.addEventListener('click', (e) => {
       e.stopPropagation();
-      callHub('FocusTab', unit.profileUid, unit.firstTabID).catch((err) => {
+      callHub('FocusTab', unit.profileUid, unit.firstTabId).catch((err) => {
         showToast(err?.message || String(err), true);
       });
     });

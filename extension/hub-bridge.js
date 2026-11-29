@@ -460,6 +460,10 @@ async function handleHubCommand(msg, ws, gen) {
           const tabId = Number(payload.tabId);
           if (!tabId) throw new Error('missing tabId');
           const tab = await chrome.tabs.get(tabId);
+          const win = await chrome.windows.get(tab.windowId);
+          if (win.state === 'minimized') {
+            await chrome.windows.update(tab.windowId, { state: 'normal' });
+          }
           await chrome.tabs.update(tab.id, { active: true });
           await chrome.windows.update(tab.windowId, { focused: true });
           return { ok: true };
