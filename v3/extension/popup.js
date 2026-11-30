@@ -38,6 +38,11 @@ function updateAnchorMetaText() {
     const b = preset.defaultRule.anchor.fixedRect;
     els.anchorMeta.textContent = `已锁定基准：${b.width}×${b.height} (${b.left},${b.top})`;
     els.btnLockCurrent.textContent = '📌 更新锁定';
+  } else if (preset?.defaultRule?.anchor?.type === 'monitorArea') {
+    const monitor = preset.defaultRule.anchor.monitorArea;
+    const half = { leftHalf: '左半屏', rightHalf: '右半屏' }[monitor?.areaPreset] || '全屏';
+    els.anchorMeta.textContent = [monitor?.display?.label || '指定显示器', half].join(' · ');
+    els.btnLockCurrent.textContent = '📌 锁定';
   } else if (currentNormalWindow) {
     const activeTab =
       (currentNormalWindow.tabs || []).find((t) => t.active) || currentNormalWindow.tabs?.[0];

@@ -138,7 +138,7 @@ func TestInferProfileLayoutRoundTrips(t *testing.T) {
 				ck := "ind-" + id
 				r := origPlan.RectsByProfile["p1"][ck].Rect
 				carriers[i] = CapturedCarrier{
-					CarrierID:  ck,
+					CarrierID:   ck,
 					Selected:    true,
 					Bound:       true,
 					WindowState: "normal",
@@ -171,70 +171,135 @@ func TestInferProfileLayoutRoundTrips(t *testing.T) {
 	}
 }
 
-func TestInferPartialGridOccupancyAndAutoMergeAcrossProfiles(t *testing.T) {
-	displays := []model.DisplayInfo{
-		{
-			ID:       1,
-			Label:    "主屏",
-			Primary:  true,
-			Bounds:   model.Rect{Left: 0, Top: 0, Width: 1920, Height: 1080},
-			WorkArea: model.Rect{Left: 0, Top: 0, Width: 1920, Height: 1040},
-		},
+func TestInferDesktopLayoutsValidatesCombinedGrid(t *testing.T) {
+	area := model.Rect{Width: 1920, Height: 1040}
+	displays := []model.DisplayInfo{{Label: "主屏", Primary: true, Bounds: area, WorkArea: area}}
+	grid := model.ZoneRule{
+		Anchor: model.ZoneAnchor{Type: "monitorArea", MonitorArea: &model.MonitorAreaAnchor{
+			Display: displayRefAt(displays, 0), AreaPreset: "full",
+		}},
+		Strategy: model.ZoneStrategy{Type: "grid", Grid: &model.GridStrategy{Cols: 3, Rows: 2}},
 	}
+	settings := model.DefaultHubSettings()
+	cells := ComputeGridPositions(area, 3, 2, 6, 0, settings.Global.WinBorderComp)
+	for _, tc := range []struct {
+		name          string
+		winBorderComp bool
+		rows          [][]int
+		strategy      string
+	}{
+		{"full grid across profiles", true, [][]int{{0, 1, 2}, {3, 4, 5}}, "grid"},
+		{"overlapping local matches", true, [][]int{{0}, {0}}, "freeform"},
+		{"only the second row is online", true, [][]int{{3, 4, 5}}, "freeform"},
+		{"second row without border comp infers tile", false, [][]int{{3, 4, 5}}, "tile"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			curSettings := settings
+			curSettings.Global.WinBorderComp = tc.winBorderComp
+			curCells := ComputeGridPositions(area, 3, 2, 6, 0, curSettings.Global.WinBorderComp)
+			var profiles []model.LiveProfile
+			captures := make(map[string]CaptureBoundsPayload)
+			for i, slots := range tc.rows {
+				uid := fmt.Sprintf("p%d", i+1)
+				slotIDs := make([]string, len(slots))
+				capture := CaptureBoundsPayload{ActivePresetID: "pr1"}
+				for j, slot := range slots {
+					id := fmt.Sprintf("t%d", j)
+					slotIDs[j] = id
+					capture.Carriers = append(capture.Carriers, CapturedCarrier{
+						CarrierID: "ind-" + id, Selected: true, Bound: true,
+						WindowState: "normal", Bounds: &curCells[slot].Rect,
+					})
+				}
+				profiles = append(profiles, buildTestProfileFromSlots(uid, slotIDs))
+				captures[uid] = capture
+			}
+			inferred := InferDesktopLayouts(curSettings, profiles, displays, captures, []model.ZoneRule{grid})
+			for i := range profiles {
+				p := &profiles[i]
+				applyHubPatchToProfile(p, inferred[p.UID].PlacementsPatch)
+			}
+			replayed := PlanZones(curSettings, profiles, nil, displays, "")
+			if len(replayed.ZoneProjections) != 1 || replayed.ZoneProjections[0].Zone.Strategy.Type != tc.strategy {
+				t.Fatalf("want a combined %s zone, got %+v", tc.strategy, replayed.ZoneProjections)
+			}
+			for uid, capture := range captures {
+				for _, c := range capture.Carriers {
+					if got := replayed.RectsByProfile[uid][c.CarrierID].Rect; !rectsWithinTol(got, *c.Bounds, inferMatchTolPx) {
+						t.Errorf("%s / %s: replayed %+v, captured %+v", uid, c.CarrierID, got, *c.Bounds)
+					}
+				}
+			}
+		})
+	}
+	_ = cells
 
-	gridRule := model.ZoneRule{
-		Anchor:   model.ZoneAnchor{Type: "monitorArea", MonitorArea: &model.MonitorAreaAnchor{Display: model.DisplayRefForIndex(0), AreaPreset: "full"}},
-		Strategy: model.ZoneStrategy{Type: "grid", Grid: &model.GridStrategy{Cols: 3, Rows: 2, Gap: 0}},
-	}
-	cells := ComputeGridPositions(displays[0].WorkArea, 3, 2, 6, 0, true)
-
-	// Profile 1 occupies row 0 (cells 0, 1, 2)
-	p1 := buildTestProfileFromSlots("p1", []string{"a", "b", "c"})
-	cap1 := CaptureBoundsPayload{
-		ActivePresetID: "pr1",
-		Carriers: []CapturedCarrier{
-			{CarrierID: "ind-a", Selected: true, Bound: true, WindowState: "normal", Bounds: &cells[0].Rect},
-			{CarrierID: "ind-b", Selected: true, Bound: true, WindowState: "normal", Bounds: &cells[1].Rect},
-			{CarrierID: "ind-c", Selected: true, Bound: true, WindowState: "normal", Bounds: &cells[2].Rect},
-		},
-	}
-	res1 := InferProfileLayout(p1, cap1, displays, true, nil)
-
-	// Profile 2 occupies ONLY row 1 (cells 3, 4, 5)
-	p2 := buildTestProfileFromSlots("p2", []string{"d", "e", "f"})
-	cap2 := CaptureBoundsPayload{
-		ActivePresetID: "pr1",
-		Carriers: []CapturedCarrier{
-			{CarrierID: "ind-d", Selected: true, Bound: true, WindowState: "normal", Bounds: &cells[3].Rect},
-			{CarrierID: "ind-e", Selected: true, Bound: true, WindowState: "normal", Bounds: &cells[4].Rect},
-			{CarrierID: "ind-f", Selected: true, Bound: true, WindowState: "normal", Bounds: &cells[5].Rect},
-		},
-	}
-	res2 := InferProfileLayout(p2, cap2, displays, true, nil)
-
-	if res2.PlacementsPatch["ind-d"].Rule.Strategy.Type != "grid" ||
-		res2.PlacementsPatch["ind-d"].Rule.Strategy.Grid == nil ||
-		res2.PlacementsPatch["ind-d"].Rule.Strategy.Grid.Cols != 3 ||
-		res2.PlacementsPatch["ind-d"].Rule.Strategy.Grid.Rows != 2 {
-		t.Fatalf("expected p2 row-2-only windows to infer 3x2 grid, got %+v", res2.PlacementsPatch["ind-d"].Rule)
-	}
-	if res2.PlacementsPatch["ind-d"].Rank != model.RankForIndex(3) || res2.PlacementsPatch["ind-e"].Rank != model.RankForIndex(4) || res2.PlacementsPatch["ind-f"].Rank != model.RankForIndex(5) {
-		t.Fatalf("expected p2 Ranks for 3,4,5, got %q,%q,%q",
-			res2.PlacementsPatch["ind-d"].Rank, res2.PlacementsPatch["ind-e"].Rank, res2.PlacementsPatch["ind-f"].Rank)
-	}
-
-	applyHubPatchToProfile(&p1, res1.PlacementsPatch)
-	applyHubPatchToProfile(&p2, res2.PlacementsPatch)
-	projs, _ := ProjectWindowUnits([]model.LiveProfile{p1, p2}, nil, displays)
-	if len(projs) != 1 || len(projs[0].Units) != 6 {
-		t.Fatalf("expected p1 and p2 to auto-merge into 1 grid zone with 6 ordered units, got %d zones", len(projs))
-	}
-	for i, wantKey := range []string{"ind-a", "ind-b", "ind-c", "ind-d", "ind-e", "ind-f"} {
-		if projs[0].Units[i].CarrierID != wantKey {
-			t.Fatalf("unit[%d] = %s, want %s", i, projs[0].Units[i].CarrierID, wantKey)
+	// Ensure unsampled (unopened/minimized) selected carriers do not remain orphaned in a stale grid zone on fallback.
+	t.Run("unsampled carrier moves to fallback freeform zone", func(t *testing.T) {
+		p1 := buildTestProfileFromSlots("p1", []string{"open", "unopened"})
+		p2 := buildTestProfileFromSlots("p2", []string{"clash"})
+		captures := map[string]CaptureBoundsPayload{
+			"p1": {
+				ActivePresetID: "pr1",
+				Carriers: []CapturedCarrier{
+					{CarrierID: "ind-open", Selected: true, Bound: true, WindowState: "normal", Bounds: &cells[0].Rect},
+					{CarrierID: "ind-unopened", Selected: true, Bound: false, WindowState: ""},
+				},
+			},
+			"p2": {
+				ActivePresetID: "pr1",
+				Carriers: []CapturedCarrier{
+					{CarrierID: "ind-clash", Selected: true, Bound: true, WindowState: "normal", Bounds: &cells[0].Rect},
+				},
+			},
 		}
+		inferred := InferDesktopLayouts(settings, []model.LiveProfile{p1, p2}, displays, captures, []model.ZoneRule{grid})
+		applyHubPatchToProfile(&p1, inferred["p1"].PlacementsPatch)
+		applyHubPatchToProfile(&p2, inferred["p2"].PlacementsPatch)
+		replayed := PlanZones(settings, []model.LiveProfile{p1, p2}, nil, displays, "")
+		if len(replayed.ZoneProjections) != 1 || replayed.ZoneProjections[0].Zone.Strategy.Type != "freeform" {
+			t.Fatalf("expected all carriers (including unsampled) in 1 freeform zone, got %+v", replayed.ZoneProjections)
+		}
+	})
+}
+
+func TestInferSparseGridReplaysCapturedGeometry(t *testing.T) {
+	area := model.Rect{Left: 0, Top: 0, Width: 1920, Height: 1040}
+	displays := []model.DisplayInfo{{Label: "主屏", Primary: true, Bounds: area, WorkArea: area}}
+	grid := model.ZoneRule{
+		Anchor: model.ZoneAnchor{Type: "monitorArea", MonitorArea: &model.MonitorAreaAnchor{
+			Display: displayRefAt(displays, 0), AreaPreset: "full",
+		}},
+		Strategy: model.ZoneStrategy{Type: "grid", Grid: &model.GridStrategy{Cols: 3, Rows: 2}},
 	}
-	_ = gridRule
+	cells := ComputeGridPositions(area, 3, 2, 6, 0, true)
+	for _, tc := range []struct {
+		name  string
+		slots []int
+	}{
+		{"second row only", []int{3, 4, 5}},
+		{"holes between cells", []int{0, 2, 4}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			slotIDs := []string{"d", "e", "f"}
+			p := buildTestProfileFromSlots("p2", slotIDs)
+			captured := CaptureBoundsPayload{ActivePresetID: "pr1"}
+			for i, slot := range tc.slots {
+				captured.Carriers = append(captured.Carriers, CapturedCarrier{
+					CarrierID: "ind-" + slotIDs[i], Selected: true, Bound: true,
+					WindowState: "normal", Bounds: &cells[slot].Rect,
+				})
+			}
+			inferred := InferProfileLayout(p, captured, displays, true, []model.ZoneRule{grid})
+			applyHubPatchToProfile(&p, inferred.PlacementsPatch)
+			plan := PlanZones(model.DefaultHubSettings(), []model.LiveProfile{p}, nil, displays, "")
+			for _, c := range captured.Carriers {
+				if got := plan.RectsByProfile[p.UID][c.CarrierID].Rect; !rectsWithinTol(got, *c.Bounds, inferMatchTolPx) {
+					t.Errorf("%s: replayed %+v, captured %+v", c.CarrierID, got, *c.Bounds)
+				}
+			}
+		})
+	}
 }
 
 func TestInferMaximizedMinimizedSingleScatterAndFreeform(t *testing.T) {

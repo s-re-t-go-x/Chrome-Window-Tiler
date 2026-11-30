@@ -113,7 +113,8 @@ export function computeAlignedPositions({
   workArea = DEFAULT_WORK_AREA,
   gap = 0,
   winBorderComp = true,
-  wrapMode = 'anchor'
+  wrapMode = 'anchor',
+  maxPerRow = 0
 }) {
   if (!count || count <= 0) return [];
 
@@ -150,6 +151,7 @@ export function computeAlignedPositions({
 
   let curLeft = anchor.left;
   let curTop = anchor.top;
+  let colInRow = 1;
   let inOverflow = false;
   let cascadeIndex = 0;
 
@@ -158,9 +160,12 @@ export function computeAlignedPositions({
       let nextLeft = curLeft + stepX;
       let nextTop = curTop;
 
-      if (nextLeft + anchor.width > rightLimit) {
+      if (nextLeft + anchor.width > rightLimit || (maxPerRow > 0 && colInRow >= maxPerRow)) {
         nextLeft = rowStartX;
         nextTop = curTop + stepY;
+        colInRow = 1;
+      } else {
+        colInRow += 1;
       }
 
       if (nextTop + anchor.height > bottomLimit) {
@@ -466,6 +471,153 @@ export function normalizeZoneRule(raw) {
   return { name, anchor, strategy };
 }
 
+// HubApp.displaysSnapshot puts the primary first and stores cleanDisplayLabel
+// in the fingerprint. Other displays keep their Chrome enumeration order.
+function stripDisplaySizeSuffix(label) {
+  return String(label ?? '').trim().replace(/\s+\(\d+[×x]\d+\)$/, '').trim();
+}
+
+function displayAreaForRef(displays, ref) {
+  const ordered = [...displays].sort((a, b) => Number(!!b.isPrimary) - Number(!!a.isPrimary));
+  const primary = ordered.find((d) => d.isPrimary);
+  let display = ref.primary ? primary : null;
+  if (!display && ref.label) {
+    const refBase = stripDisplaySizeSuffix(ref.label);
+    display = ordered.find((d, idx) => {
+      const area = d.workArea || d.bounds;
+      if (!area) return false;
+      const name = String(d.name || '').trim();
+      const device = /^\\\\\.\\DISPLAY(.*)$/i.exec(name);
+      const base = device ? '显示器 ' + (device[1].trim() || idx + 1) : name || '显示器 ' + (idx + 1);
+      const hubBase = base + (d.isPrimary ? ' [主屏]' : '');
+      const hubLabel = hubBase + ' (' + area.width + '×' + area.height + ')';
+      const labelMatches =
+        ref.label === hubLabel ||
+        ref.label === name ||
+        refBase === hubBase ||
+        (name && refBase === name);
+      if (!labelMatches) return false;
+      if (!ref.width || !ref.height) return true;
+      return [area, d.bounds].some(
+        (r) => r && r.width === ref.width && (r.height === ref.height || Math.abs(r.height - ref.height) <= 120)
+      );
+    });
+  }
+  display ||= ordered[ref.fallbackIndex] || primary || ordered[0];
+  return display?.workArea || display?.bounds || DEFAULT_WORK_AREA;
+}
+
+function rectsOverlapArea(rect, area) {
+  if (!rect || !area) return false;
+  const rW = Math.max(1, Number(rect.width ?? 0));
+  const rH = Math.max(1, Number(rect.height ?? 0));
+  const aW = Math.max(1, Number(area.width ?? 0));
+  const aH = Math.max(1, Number(area.height ?? 0));
+  const ix = Math.max(0, Math.min(rect.left + rW, area.left + aW) - Math.max(rect.left, area.left));
+  const iy = Math.max(0, Math.min(rect.top + rH, area.top + aH) - Math.max(rect.top, area.top));
+  return ix > 0 && iy > 0;
+}
+
+export const FREEFORM_HUB_MESSAGE = '自由布局需要通过 Hub 执行';
+
+// All coordinates are in Chrome logical pixels. Keep the full display for the
+// minimap even when the rule uses a smaller area to place windows.
+export function planDefaultRule({ rule, displays = [], activeBounds, count, winBorderComp = true, keepExternalAnchor = false, restoreActiveWindow = false }) {
+  const { anchor, strategy } = normalizeZoneRule(rule);
+  const border = winBorderComp ? 7 : 0;
+  let start = anchor.type === 'fixedRect' ? anchor.fixedRect : activeBounds;
+  const monitor = anchor.monitorArea;
+  const workArea = monitor
+    ? displayAreaForRef(displays, monitor.display)
+    : start ? findDisplayForBounds(start, displays) : displayAreaForRef(displays, { primary: true });
+  let area = { ...workArea };
+  if (strategy.type === 'freeform') return { workArea, rects: [], error: FREEFORM_HUB_MESSAGE };
+
+  if (anchor.type === 'followActive' && restoreActiveWindow && activeBounds?.state && activeBounds.state !== 'normal') {
+    return { workArea, rects: [], error: '基准窗口还原后可预览布局' };
+  }
+
+  if (monitor) {
+    const half = Math.floor(area.width / 2);
+    if (monitor.areaPreset === 'leftHalf') area.width = Math.max(200, half);
+    if (monitor.areaPreset === 'rightHalf') {
+      area.left += half;
+      area.width = Math.max(200, area.width - half);
+    }
+    let width = strategy.tile?.width || 654;
+    let height = strategy.tile?.height || 520;
+    if (strategy.type === 'stack') {
+      width = area.width + 2 * border;
+      height = area.height + border;
+    } else if (strategy.type === 'cascade') {
+      width = Math.max(360, area.width - 140);
+      height = Math.max(300, area.height - 140);
+      width = (width > 820 ? 720 : width) + 2 * border;
+      height = (height > 820 ? 720 : height) + border;
+    }
+    start = {
+      left: area.left - border, top: area.top,
+      width: Math.min(width, area.width + 2 * border), height: Math.min(height, area.height + border)
+    };
+  } else if (!start) {
+    start = {
+      left: area.left - border, top: area.top,
+      width: Math.min(640, area.width), height: Math.min(520, area.height)
+    };
+  } else {
+    start = normalizeRect(start);
+    if (anchor.type === 'followActive') {
+      const hasAnyDisplayOverlap = displays.length === 0
+        ? rectsOverlapArea(start, workArea)
+        : displays.some((d) => rectsOverlapArea(start, d.bounds || d.workArea));
+      if (!hasAnyDisplayOverlap) {
+        start = {
+          left: area.left - border,
+          top: area.top,
+          width: Math.min(start.width, area.width + 2 * border),
+          height: Math.min(start.height, area.height + border)
+        };
+      }
+    }
+  }
+
+  let rects;
+  switch (strategy.type) {
+    case 'grid': {
+      const bounds = monitor ? area : {
+        left: start.left + border, top: start.top,
+        width: Math.max(200, start.width - 2 * border), height: Math.max(150, start.height - border)
+      };
+      rects = computeGridPositions({ bounds, count, winBorderComp, ...strategy.grid });
+      break;
+    }
+    case 'stack':
+      rects = Array.from({ length: count }, () => ({ ...start, overflowed: false }));
+      break;
+    case 'cascade': {
+      const { offsetX, offsetY } = strategy.cascade;
+      const maxLeft = area.left + area.width + border - start.width;
+      const maxTop = area.top + area.height + border - start.height;
+      const fit = 1 + Math.max(0, Math.floor(Math.min(
+        (maxLeft - start.left) / offsetX, (maxTop - start.top) / offsetY
+      )));
+      rects = Array.from({ length: count }, (_, i) => ({
+        ...start,
+        left: Math.min(maxLeft, start.left + (i % fit) * offsetX),
+        top: Math.min(maxTop, start.top + (i % fit) * offsetY),
+        overflowed: i >= fit
+      }));
+      break;
+    }
+    default:
+      rects = computeAlignedPositions({ anchorBounds: start, workArea: area, count, winBorderComp, ...strategy.tile });
+  }
+  if (keepExternalAnchor && activeBounds && rects.length) {
+    rects[0] = { ...normalizeRect(activeBounds), overflowed: false };
+  }
+  return { workArea, rects };
+}
+
 /**
  * Compute grid positions directly for standalone single-extension mode.
  */
@@ -479,8 +631,10 @@ export function computeGridPositions({ bounds = DEFAULT_WORK_AREA, cols = 3, row
   const compY = winBorderComp ? 7 : 0;
   const edgeTolX = winBorderComp ? 7 : 0;
   const edgeTolY = winBorderComp ? 7 : 0;
-  const visW = Math.max(180, Math.floor((waWidth - gap * (c - 1)) / c));
-  const visH = Math.max(140, Math.floor((waHeight - gap * (r - 1)) / r));
+  const minVisW = Math.max(180, 200 - compX);
+  const minVisH = Math.max(140, 150 - compY);
+  const visW = Math.max(minVisW, Math.floor((waWidth - gap * (c - 1)) / c));
+  const visH = Math.max(minVisH, Math.floor((waHeight - gap * (r - 1)) / r));
   const cellW = visW + compX;
   const cellH = visH + compY;
   const startX = Math.round(bounds.left ?? 0) - edgeTolX;
@@ -573,6 +727,13 @@ export function validateAndNormalizeWorkspaceImport(rawJson) {
 
   if (!data || typeof data !== 'object' || !Array.isArray(data.presets) || data.presets.length === 0) {
     throw new Error('配置中缺少有效的方案列表（presets）');
+  }
+
+  if (data.version !== 3) {
+    if (Number.isInteger(data.version)) {
+      throw new Error('不支持导入 v' + data.version + ' 配置，当前版本仅支持 v3 备份');
+    }
+    throw new Error('配置缺少有效的版本号，当前版本仅支持 v3 备份');
   }
 
   const defaults = createDefaultWorkspace();
@@ -948,7 +1109,7 @@ export function resolveAlignOnlyParams({
 
   const defAnchor = preset?.defaultRule?.anchor;
   const isLockedMode = Boolean(
-    defAnchor?.type === 'fixedRect' && isValidBounds(defAnchor?.fixedRect)
+    defAnchor?.type === 'monitorArea' || (defAnchor?.type === 'fixedRect' && isValidBounds(defAnchor.fixedRect))
   );
 
   const uncheckedAnchor = carriers.some(
@@ -967,7 +1128,7 @@ export function resolveAlignOnlyParams({
 
   return {
     isLockedMode,
-    anchorBoundsOverride: isLockedMode ? normalizeRect(defAnchor.fixedRect) : null,
+    anchorBoundsOverride: defAnchor?.type === 'fixedRect' && isLockedMode ? normalizeRect(defAnchor.fixedRect) : null,
     selectedWindowIds,
     includeAnchorInLayout
   };

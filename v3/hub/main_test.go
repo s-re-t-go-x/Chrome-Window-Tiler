@@ -4,10 +4,10 @@ import (
 	"archive/zip"
 	"bytes"
 	"context"
-	"path/filepath"
 	"encoding/base64"
 	"encoding/json"
 	"io"
+	"path/filepath"
 	"strings"
 	"sync"
 	"testing"
@@ -287,7 +287,7 @@ func TestHubServiceReorderProfilesSyncsMultiProfileZoneOrder(t *testing.T) {
 			DefaultRule: sharedRule,
 			Carriers: []model.Carrier{
 				mkCarrier("a1", "A1", "https://a1.com", true, &model.HubCarrierMeta{Rule: &sharedRule, Rank: model.RankForIndex(0)}),
-				mkCarrier("a2", "A2", "https://a2.com", true, &model.HubCarrierMeta{Rule: &sharedRule, Rank: model.RankForIndex(1)}),
+				mkCarrier("a2", "A2", "https://a2.com", true, nil),
 			},
 		}},
 	}
@@ -299,7 +299,7 @@ func TestHubServiceReorderProfilesSyncsMultiProfileZoneOrder(t *testing.T) {
 			DefaultRule: sharedRule,
 			Carriers: []model.Carrier{
 				mkCarrier("b1", "B1", "https://b1.com", true, &model.HubCarrierMeta{Rule: &sharedRule, Rank: model.RankForIndex(2)}),
-				mkCarrier("b2", "B2", "https://b2.com", true, &model.HubCarrierMeta{Rule: &sharedRule, Rank: model.RankForIndex(3)}),
+				mkCarrier("b2", "B2", "https://b2.com", true, nil),
 			},
 		}},
 	}
@@ -313,6 +313,14 @@ func TestHubServiceReorderProfilesSyncsMultiProfileZoneOrder(t *testing.T) {
 	units := view.ZoneProjections[0].Units
 	if units[0].ProfileUID != "p2" || units[2].ProfileUID != "p1" {
 		t.Fatalf("expected p2 units before p1 units after ReorderProfiles, got %+v", units)
+	}
+	p1After, _ := srv.GetProfile("p1")
+	p2After, _ := srv.GetProfile("p2")
+	if hmA2, ok := carrierMeta(p1After, "a2"); !ok || hmA2.Rule != nil || !model.IsValidRank(hmA2.Rank) {
+		t.Fatalf("expected inherited a2 to preserve Rule==nil and gain Rank, got %+v", hmA2)
+	}
+	if hmB2, ok := carrierMeta(p2After, "b2"); !ok || hmB2.Rule != nil || !model.IsValidRank(hmB2.Rank) {
+		t.Fatalf("expected inherited b2 to preserve Rule==nil and gain Rank, got %+v", hmB2)
 	}
 }
 
@@ -465,7 +473,7 @@ func TestHubServiceReorderZoneUnitsSingleProfileFractionalWrite(t *testing.T) {
 	})
 
 	zoneKey := model.DeriveZoneKey(sharedGrid)
-	view, err := svc.ReorderZoneUnits(zoneKey, []string{"p1::a1", "p2::b1", "p1::a2"})
+	view, err := svc.ReorderZoneUnits(zoneKey, "p2::b1", "p1::a2", true)
 	if err != nil {
 		t.Fatalf("ReorderZoneUnits failed: %v", err)
 	}
@@ -474,6 +482,111 @@ func TestHubServiceReorderZoneUnitsSingleProfileFractionalWrite(t *testing.T) {
 	}
 	if view.ZoneProjections[0].Units[1].ID != "p2::b1" {
 		t.Fatalf("expected p2::b1 in middle slot, got %+v", view.ZoneProjections[0].Units)
+	}
+}
+
+func TestHubServiceReorderZoneUnitsWritesDraggedInheritedCarrier(t *testing.T) {
+	svc, srv, addr := setupTestHubService(t)
+	makeWorkspace := func(id string) model.Workspace {
+		ws := model.DefaultWorkspace()
+		ws.Presets[0].Carriers = []model.Carrier{mkCarrier(id, id, "https://example.com", true, nil)}
+		return ws
+	}
+	a := connectMockExt(t, srv, addr, "p1", makeWorkspace("a"), model.HubMeta{}, nil)
+	b := connectMockExt(t, srv, addr, "p2", makeWorkspace("b"), model.HubMeta{}, nil)
+	zoneKey := svc.GetState().ZoneProjections[0].Zone.ID
+	view, err := svc.ReorderZoneUnits(zoneKey, "p1::a", "p2::b", false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	units := view.ZoneProjections[0].Units
+	if len(units) != 2 || units[0].ID != "p2::b" || units[1].ID != "p1::a" {
+		t.Fatalf("dragged a after b, got %+v", units)
+	}
+
+	p, _ := srv.GetProfile("p1")
+	meta, ok := carrierMeta(p, "a")
+	if !ok || meta.Rule != nil || !model.IsValidRank(meta.Rank) {
+		t.Fatalf("expected a rank and preserved inheritance, got %+v", meta)
+	}
+	a.mu.Lock()
+	aCount := len(a.commands)
+	a.mu.Unlock()
+	b.mu.Lock()
+	bCount := len(b.commands)
+	b.mu.Unlock()
+	if aCount != 1 || bCount != 0 {
+		t.Fatalf("unexpected bridge writes a=%d b=%d", aCount, bCount)
+	}
+
+	if _, err := svc.ReorderZoneUnits(zoneKey, "p1::a", "", false); err != nil {
+		t.Fatal(err)
+	}
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	if len(a.commands) != aCount {
+		t.Fatal("no-op reorder wrote a new rank")
+	}
+}
+
+func TestHubServiceReorderBreaksOnlyTheRankTieAtDrop(t *testing.T) {
+	svc, srv, addr := setupTestHubService(t)
+	makeWorkspace := func(id, rank string) model.Workspace {
+		ws := model.DefaultWorkspace()
+		ws.Presets[0].Carriers = []model.Carrier{
+			mkCarrier(id, id, "https://example.com", true, &model.HubCarrierMeta{Rank: rank}),
+		}
+		return ws
+	}
+	for _, pair := range []struct{ id, rank string }{{"a", "B"}, {"b", "B"}, {"c", "D"}, {"d", "E"}} {
+		connectMockExt(t, srv, addr, pair.id, makeWorkspace(pair.id, pair.rank), model.HubMeta{}, nil)
+	}
+	zoneKey := svc.GetState().ZoneProjections[0].Zone.ID
+	view, err := svc.ReorderZoneUnits(zoneKey, "c::c", "b::b", true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for i, want := range []string{"a::a", "c::c", "b::b", "d::d"} {
+		unit := view.ZoneProjections[0].Units[i]
+		if unit.ID != want || unit.HasRuleOverride || (unit.ID == "d::d" && unit.Rank != "E") {
+			t.Fatalf("slot %d = %+v, want inherited %s", i, unit, want)
+		}
+	}
+}
+
+func TestHubServiceRejectsLegacyBackupBeforeSaving(t *testing.T) {
+	svc, srv, addr := setupTestHubService(t)
+	ext := connectMockExt(t, srv, addr, "p1", model.DefaultWorkspace(), model.HubMeta{}, nil)
+	raw := `{"version":2,"presets":[{"id":"legacy","independentSlots":[{"id":"s1","url":"https://example.com"}]}]}`
+	if _, err := svc.ImportProfileWorkspaceJSON("p1", raw); err == nil || !strings.Contains(err.Error(), "不支持导入 v2") {
+		t.Fatalf("unexpected legacy JSON result: %v", err)
+	}
+
+	for _, tc := range []struct{ name, content string }{
+		{"profiles/legacy.json", raw},
+		{"hub-backup.json", `{"format":"tiler-hub-backup","version":1,"profiles":[{"workspace":` + raw + `}]}`},
+	} {
+		var buf bytes.Buffer
+		zw := zip.NewWriter(&buf)
+		f, err := zw.Create(tc.name)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := io.WriteString(f, tc.content); err != nil {
+			t.Fatal(err)
+		}
+		if err := zw.Close(); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := svc.ParseBackupZip(base64.StdEncoding.EncodeToString(buf.Bytes())); err == nil ||
+			!strings.Contains(err.Error(), "不支持导入 v2") {
+			t.Fatalf("unexpected legacy ZIP %s result: %v", tc.name, err)
+		}
+	}
+	ext.mu.Lock()
+	defer ext.mu.Unlock()
+	if len(ext.commands) != 0 {
+		t.Fatalf("invalid import sent commands: %+v", ext.commands)
 	}
 }
 
@@ -532,4 +645,252 @@ func TestHubServiceMergeZoneGroupAndResetToDefault(t *testing.T) {
 	if len(resetView.ZoneProjections) != 2 {
 		t.Fatalf("expected 2 zones after resetting p2::b1 to DefaultRule, got %d", len(resetView.ZoneProjections))
 	}
+}
+
+func TestHubServiceExecutionCommandsUseBridgeContractKeys(t *testing.T) {
+	svc, srv, addr := setupTestHubService(t)
+	stackRule := model.ZoneRule{
+		Name:     "叠放区",
+		Anchor:   model.ZoneAnchor{Type: "monitorArea", MonitorArea: &model.MonitorAreaAnchor{Display: model.DisplayRefForIndex(0), AreaPreset: "full"}},
+		Strategy: model.ZoneStrategy{Type: "stack"},
+	}
+	tileRule := model.ZoneRule{
+		Name:     "平铺区",
+		Anchor:   model.ZoneAnchor{Type: "monitorArea", MonitorArea: &model.MonitorAreaAnchor{Display: model.DisplayRefForIndex(0), AreaPreset: "leftHalf"}},
+		Strategy: model.ZoneStrategy{Type: "tile", Tile: &model.TileStrategy{WrapMode: "anchor"}},
+	}
+
+	ws := model.Workspace{
+		Version:        3,
+		ActivePresetID: "pr1",
+		Presets: []model.Preset{{
+			ID:          "pr1",
+			DefaultRule: stackRule,
+			Carriers: []model.Carrier{
+				mkCarrier("c1", "C1", "https://1.com", true, nil),
+				mkCarrier("c2", "C2", "https://2.com", true, nil),
+				mkCarrier("c3", "C3", "https://3.com", true, &model.HubCarrierMeta{Rule: &tileRule, Rank: model.RankForIndex(0)}),
+			},
+		}},
+	}
+
+	var mu sync.Mutex
+	payloads := make(map[string][]map[string]any)
+	connectMockExt(t, srv, addr, "p1", ws, model.HubMeta{Alias: "号1"}, func(msg relay.HubMessage) (bool, any, string) {
+		raw, _ := json.Marshal(msg.Payload)
+		var m map[string]any
+		_ = json.Unmarshal(raw, &m)
+		mu.Lock()
+		payloads[msg.CommandType] = append(payloads[msg.CommandType], m)
+		mu.Unlock()
+		return true, map[string]any{"alignedCount": 2}, ""
+	})
+
+	if res := svc.ExecuteAllZones(); !res.OK {
+		t.Fatalf("ExecuteAllZones failed: %+v", res)
+	}
+	stackKey := model.DeriveZoneKey(stackRule)
+	if res := svc.ExecuteZone(stackKey); !res.OK {
+		t.Fatalf("ExecuteZone failed: %+v", res)
+	}
+	if res := svc.AlignAllZones(); !res.OK {
+		t.Fatalf("AlignAllZones failed: %+v", res)
+	}
+
+	mu.Lock()
+	defer mu.Unlock()
+	if len(payloads["EXECUTE_BY_KEY"]) < 2 {
+		t.Fatalf("expected 2 EXECUTE_BY_KEY commands, got %d", len(payloads["EXECUTE_BY_KEY"]))
+	}
+	execAll := payloads["EXECUTE_BY_KEY"][0]
+	if _, ok := execAll["rectByCarrierId"]; !ok {
+		t.Fatalf("EXECUTE_BY_KEY missing rectByCarrierId: %+v", execAll)
+	}
+	if _, bad := execAll["rectByCarrierID"]; bad {
+		t.Fatalf("EXECUTE_BY_KEY must not send legacy rectByCarrierID")
+	}
+	execScoped := payloads["EXECUTE_BY_KEY"][1]
+	if _, ok := execScoped["scopedCarrierIds"]; !ok {
+		t.Fatalf("scoped EXECUTE_BY_KEY missing scopedCarrierIds: %+v", execScoped)
+	}
+	if _, bad := execScoped["scopedCarrierIDs"]; bad {
+		t.Fatalf("scoped EXECUTE_BY_KEY must not send legacy scopedCarrierIDs")
+	}
+	if len(payloads["ALIGN_BY_KEY"]) != 1 || payloads["ALIGN_BY_KEY"][0]["rectByCarrierId"] == nil {
+		t.Fatalf("ALIGN_BY_KEY missing rectByCarrierId: %+v", payloads["ALIGN_BY_KEY"])
+	}
+	if len(payloads["FOCUS_CARRIERS"]) == 0 || payloads["FOCUS_CARRIERS"][0]["carrierIds"] == nil {
+		t.Fatalf("FOCUS_CARRIERS missing carrierIds: %+v", payloads["FOCUS_CARRIERS"])
+	}
+	if _, bad := payloads["FOCUS_CARRIERS"][0]["carrierIDs"]; bad {
+		t.Fatalf("FOCUS_CARRIERS must not send legacy carrierIDs")
+	}
+}
+
+func TestHubServiceApplyBatchesRejectsStalePresetSwitch(t *testing.T) {
+	svc, srv, addr := setupTestHubService(t)
+	ws := model.Workspace{
+		Version:        3,
+		ActivePresetID: "prA",
+		Presets: []model.Preset{
+			{
+				ID:          "prA",
+				Name:        "方案A",
+				DefaultRule: model.DefaultDraftZoneRule(),
+				Carriers:    []model.Carrier{mkCarrier("same", "Same", "https://a.com", true, nil)},
+			},
+			{
+				ID:          "prB",
+				Name:        "方案B",
+				DefaultRule: model.DefaultPresetRule(),
+				Carriers:    []model.Carrier{mkCarrier("same", "Same", "https://b.com", true, nil)},
+			},
+		},
+	}
+	connectMockExt(t, srv, addr, "p1", ws, model.HubMeta{Alias: "号1"}, func(msg relay.HubMessage) (bool, any, string) {
+		if msg.CommandType == "SAVE_PROFILE_STATE" {
+			raw, _ := json.Marshal(msg.Payload)
+			var p struct {
+				ExpectedActivePresetID string `json:"expectedActivePresetId"`
+			}
+			_ = json.Unmarshal(raw, &p)
+			if p.ExpectedActivePresetID != "prB" {
+				return false, nil, "扩展当前方案已切换，已取消写回"
+			}
+		}
+		return true, map[string]any{"ok": true}, ""
+	})
+
+	_, profiles, _, plan := svc.app.currentPlan("")
+	zoneA := plan.ZoneProjections[0].Zone
+	batches := map[string]*profilePatchBatch{
+		"p1": {selection: map[string]bool{"same": false}},
+	}
+	attachExpectedPresetIDs(batches, profiles)
+
+	// Simulate extension switching to prB after plan snapshot was taken
+	srv.UpdateProfileLocal("p1", func(p *model.LiveProfile) {
+		p.Workspace.ActivePresetID = "prB"
+	})
+
+	okCount, errs := svc.app.applyProfileBatches(batches)
+	if okCount != 0 || len(errs) == 0 {
+		t.Fatalf("expected stale batch write for prA to be rejected after switch to prB, got okCount=%d errs=%v", okCount, errs)
+	}
+	pAfter, _ := srv.GetProfile("p1")
+	if !pAfter.Workspace.Presets[1].Carriers[0].Selected {
+		t.Fatalf("expected prB carrier selection untouched")
+	}
+	_ = zoneA
+}
+
+func TestHubServiceCopyProfileOverwriteStripsHubMeta(t *testing.T) {
+	svc, srv, addr := setupTestHubService(t)
+	overrideRule := model.ZoneRule{
+		Name:     "源专属区",
+		Anchor:   model.ZoneAnchor{Type: "monitorArea", MonitorArea: &model.MonitorAreaAnchor{Display: model.DisplayRefForIndex(0), AreaPreset: "rightHalf"}},
+		Strategy: model.ZoneStrategy{Type: "stack"},
+	}
+	wsSrc := model.Workspace{
+		Version:        3,
+		ActivePresetID: "pr1",
+		Presets: []model.Preset{{
+			ID:          "pr1",
+			Name:        "主力",
+			DefaultRule: model.DefaultPresetRule(),
+			Carriers: []model.Carrier{
+				mkCarrier("c1", "C1", "https://1.com", true, &model.HubCarrierMeta{Rule: &overrideRule, Rank: "11"}),
+			},
+		}},
+	}
+	wsDst := model.DefaultWorkspace()
+	connectMockExt(t, srv, addr, "src", wsSrc, model.HubMeta{Alias: "源号"}, nil)
+	connectMockExt(t, srv, addr, "dst", wsDst, model.HubMeta{Alias: "目标号"}, nil)
+
+	res, err := svc.CopyProfileConfig("src", []string{"dst"}, "overwriteAll")
+	if err != nil || !res.OK {
+		t.Fatalf("CopyProfileConfig overwriteAll failed: %v %+v", err, res)
+	}
+	dstAfter, _ := srv.GetProfile("dst")
+	if _, hasHub := carrierMeta(dstAfter, "c1"); hasHub {
+		t.Fatalf("expected overwriteAll copy to strip ext.hub metadata")
+	}
+	if dstAfter.Alias != "目标号" {
+		t.Fatalf("expected target alias preserved, got %q", dstAfter.Alias)
+	}
+}
+
+func TestHubServiceMergeZoneGroupUsesRowTolerance(t *testing.T) {
+	svc, srv, addr := setupTestHubService(t)
+	rLeft := model.Rect{Left: 40, Top: 104, Width: 360, Height: 200}
+	rRight := model.Rect{Left: 800, Top: 96, Width: 360, Height: 200}
+	ruleLeft := model.ZoneRule{
+		Anchor:   model.ZoneAnchor{Type: "fixedRect", FixedRect: &rLeft},
+		Strategy: model.ZoneStrategy{Type: "tile", Tile: &model.TileStrategy{WrapMode: "anchor"}},
+	}
+	ruleRight := model.ZoneRule{
+		Anchor:   model.ZoneAnchor{Type: "fixedRect", FixedRect: &rRight},
+		Strategy: model.ZoneStrategy{Type: "tile", Tile: &model.TileStrategy{WrapMode: "anchor"}},
+	}
+	makeWS := func(id string, r model.ZoneRule) model.Workspace {
+		return model.Workspace{
+			Version:        3,
+			ActivePresetID: "pr-" + id,
+			Presets: []model.Preset{{
+				ID:          "pr-" + id,
+				DefaultRule: r,
+				Carriers:    []model.Carrier{mkCarrier(id, id, "https://example.com/"+id, true, nil)},
+			}},
+		}
+	}
+	connectMockExt(t, srv, addr, "p1", makeWS("a", ruleLeft), model.HubMeta{Alias: "左号"}, nil)
+	connectMockExt(t, srv, addr, "p2", makeWS("b", ruleRight), model.HubMeta{Alias: "右号"}, nil)
+
+	stateBefore := svc.GetState()
+	if len(stateBefore.MergeSuggestions) != 1 {
+		t.Fatalf("expected 1 merge suggestion, got %+v", stateBefore.MergeSuggestions)
+	}
+	res, err := svc.MergeZoneGroup(stateBefore.MergeSuggestions[0].ZoneKeys, false)
+	if err != nil {
+		t.Fatalf("MergeZoneGroup failed: %v", err)
+	}
+	if len(res.State.ZoneProjections) != 1 {
+		t.Fatalf("expected 1 merged zone, got %d", len(res.State.ZoneProjections))
+	}
+	anchor := res.State.ZoneProjections[0].Zone.Anchor.FixedRect
+	if anchor == nil || anchor.Left != 40 {
+		t.Fatalf("expected leftmost zone (Left=40) to be chosen as base anchor on same visual row, got %+v", anchor)
+	}
+}
+
+func TestHubServiceEquivalentDisplayRefsAutoMerge(t *testing.T) {
+	svc, srv, addr := setupTestHubService(t)
+	displays := []model.DisplayInfo{{
+		ID:       1,
+		Label:    "主屏",
+		Primary:  true,
+		Bounds:   model.Rect{Left: 0, Top: 0, Width: 1920, Height: 1080},
+		WorkArea: model.Rect{Left: 0, Top: 0, Width: 1920, Height: 1040},
+	}}
+	rIndex := model.ZoneRule{
+		Anchor:   model.ZoneAnchor{Type: "monitorArea", MonitorArea: &model.MonitorAreaAnchor{Display: model.DisplayRefForIndex(0), AreaPreset: "full"}},
+		Strategy: model.ZoneStrategy{Type: "grid", Grid: &model.GridStrategy{Cols: 3, Rows: 2}},
+	}
+	rOldTaskbar := model.ZoneRule{
+		Anchor: model.ZoneAnchor{Type: "monitorArea", MonitorArea: &model.MonitorAreaAnchor{
+			Display: model.DisplayRef{Primary: true, Label: "主屏 (1920×1032)", Width: 1920, Height: 1032, FallbackIndex: 0}, AreaPreset: "full",
+		}},
+		Strategy: model.ZoneStrategy{Type: "grid", Grid: &model.GridStrategy{Cols: 3, Rows: 2}},
+	}
+
+	ws1 := model.Workspace{Version: 3, ActivePresetID: "pr1", Presets: []model.Preset{{ID: "pr1", DefaultRule: rIndex, Carriers: []model.Carrier{mkCarrier("a", "A", "https://a.com", true, nil)}}}}
+	ws2 := model.Workspace{Version: 3, ActivePresetID: "pr2", Presets: []model.Preset{{ID: "pr2", DefaultRule: rOldTaskbar, Carriers: []model.Carrier{mkCarrier("b", "B", "https://b.com", true, nil)}}}}
+	connectMockExt(t, srv, addr, "p1", ws1, model.HubMeta{Alias: "号1"}, nil)
+	connectMockExt(t, srv, addr, "p2", ws2, model.HubMeta{Alias: "号2"}, nil)
+
+	projs, _ := coordinator.ProjectWindowUnits(srv.ProfilesSnapshot(), nil, displays)
+	if len(projs) != 1 || len(projs[0].Units) != 2 {
+		t.Fatalf("expected equivalent display refs on same monitor to merge into 1 zone, got %+v", projs)
+	}
+	_ = svc
 }

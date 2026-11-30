@@ -1,6 +1,9 @@
 package model
 
-import "strings"
+import (
+	"fmt"
+	"strings"
+)
 
 // Base62 alphabet strictly ordered by ASCII value ('0' < '9' < 'A' < 'Z' < 'a' < 'z')
 // so standard Go string comparison (<) matches lexicographic rank order.
@@ -10,6 +13,20 @@ const (
 	rankBase = len(rankAlphabet) // 62
 	rankMid  = rankBase / 2      // 31 -> 'V'
 )
+
+// InheritedRank gives a carrier without an explicit rank a stable slot near the end
+// of the rank space. The slot follows Profile UID and preset declaration order.
+func InheritedRank(profileUID string, presetIndex int) string {
+	var b strings.Builder
+	b.WriteString("zz")
+	for i := 0; i < len(profileUID); i++ {
+		c := profileUID[i]
+		b.WriteByte(rankAlphabet[1+(c>>4)])
+		b.WriteByte(rankAlphabet[1+(c&15)])
+	}
+	fmt.Fprintf(&b, "0%020dV", presetIndex)
+	return b.String()
+}
 
 func rankDigit(c byte) int {
 	switch {

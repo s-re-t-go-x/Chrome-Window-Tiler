@@ -1,7 +1,6 @@
 import {
   STORAGE_KEYS,
-  findDisplayForBounds,
-  computeAlignedPositions,
+  planDefaultRule,
   isBlankNewTabUrl,
   normalizeUrl,
   expandBatchEntries,
@@ -195,7 +194,7 @@ function getPresetTileOpts(preset) {
 function setPresetTileOpts(preset, { gap, wrapMode }) {
   preset.defaultRule = normalizeZoneRule(preset.defaultRule || createDefaultPresetRule());
   if (preset.defaultRule.strategy?.type !== 'tile') {
-    preset.defaultRule.strategy = { type: 'tile', tile: { gap: 0, wrapMode: 'anchor' } };
+    return;
   }
   preset.defaultRule.strategy.tile = {
     ...(preset.defaultRule.strategy.tile || {}),
@@ -260,7 +259,11 @@ function saveBindingsNow() {
 
 function syncOptionInputsFromState() {
   const opts = state.workspace.options;
-  const tileOpts = getPresetTileOpts(getActivePreset());
+  const preset = getActivePreset();
+  const tileOpts = getPresetTileOpts(preset);
+  const usesTile = preset?.defaultRule?.strategy?.type === 'tile';
+  els.optGap.disabled = !usesTile;
+  els.optWrapMode.disabled = !usesTile;
   els.optGap.value = String(tileOpts.gap);
   els.optWrapMode.value = tileOpts.wrapMode;
   els.optWinBorderComp.checked = opts.winBorderComp !== false;
@@ -271,7 +274,13 @@ function syncOptionInputsFromState() {
 async function loadFromStorage() {
   const stored = await chrome.storage.local.get([STORAGE_KEYS.WORKSPACE, STORAGE_KEYS.BINDINGS]);
   if (stored?.[STORAGE_KEYS.WORKSPACE]?.presets?.length > 0) {
-    state.workspace = validateAndNormalizeWorkspaceImport(stored[STORAGE_KEYS.WORKSPACE]);
+    try {
+      state.workspace = validateAndNormalizeWorkspaceImport(stored[STORAGE_KEYS.WORKSPACE]);
+    } catch (err) {
+      console.warn('[sidepanel] 本地存储配置异常，已回退默认配置:', err);
+      state.workspace = createDefaultWorkspace();
+      showToast('本地存储配置版本不受支持或已损坏，已临时使用默认配置', true);
+    }
   } else {
     state.workspace = createDefaultWorkspace();
     saveWorkspaceNow();
@@ -383,7 +392,6 @@ function focusBoundSlot(slot) {
 function renderAnchorAndPreview() {
   const preset = getActivePreset();
   const opts = state.workspace.options;
-  const tileOpts = getPresetTileOpts(preset);
   const carriers = buildWorkspaceCarriers(preset);
   const anchorSummary = getAnchorSummary();
 
@@ -395,7 +403,8 @@ function renderAnchorAndPreview() {
       lockedBounds.height >= 150
   );
 
-  els.btnAnchorModeFollow.classList.toggle('active', !isLockedMode);
+  const isMonitor = defAnchor?.type === 'monitorArea';
+  els.btnAnchorModeFollow.classList.toggle('active', !isLockedMode && !isMonitor);
   els.btnAnchorModeLocked.classList.toggle('active', isLockedMode);
   els.anchorFollowBox.classList.toggle('hidden', isLockedMode);
   els.anchorLockedBox.classList.toggle('hidden', !isLockedMode);
@@ -407,7 +416,11 @@ function renderAnchorAndPreview() {
     if (document.activeElement !== els.lockH) els.lockH.value = String(lockedBounds.height);
   } else {
     els.anchorMetrics.innerHTML = '';
-    if (anchorSummary) {
+    if (isMonitor) {
+      const monitor = defAnchor.monitorArea;
+      const half = { leftHalf: '左半屏', rightHalf: '右半屏' }[monitor.areaPreset] || '全屏';
+      els.anchorLabel.textContent = [monitor.display.label || '指定显示器', half].join(' · ');
+    } else if (anchorSummary) {
       const blankNote = anchorSummary.isBlank ? ' [空白页]' : '';
       const stateTag = anchorSummary.state !== 'normal' ? ` (${anchorSummary.state})` : '';
       els.anchorLabel.textContent = `${anchorSummary.activeTitle}${blankNote}`;
@@ -431,12 +444,6 @@ function renderAnchorAndPreview() {
     els.btnLockAnchorBounds.disabled = !anchorSummary;
   }
 
-  const fallbackBounds = isLockedMode
-    ? lockedBounds
-    : anchorSummary || { left: 0, top: 0, width: 640, height: 520 };
-  const workArea = findDisplayForBounds(fallbackBounds, state.displays);
-  els.monitorMeta.textContent = `(${workArea.width}×${workArea.height})`;
-
   const liveTabWindowMap = new Map();
   for (const [tabId, tab] of state.liveTabMap.entries()) {
     liveTabWindowMap.set(tabId, tab.windowId);
@@ -444,6 +451,8 @@ function renderAnchorAndPreview() {
 
   const {
     keepExternalAnchor,
+    anchorCarrier,
+    canReuseBlankAnchor,
     orderedCarriers
   } = resolveLayoutPlanSlots({
     carriers,
@@ -451,23 +460,20 @@ function renderAnchorAndPreview() {
     liveTabWindowMap,
     anchorWinInfo: anchorSummary,
     reuseBlankAnchor: opts.reuseBlankAnchor,
-    anchorMode: isLockedMode ? 'lockedBounds' : 'followActive'
+    anchorMode: isLockedMode || isMonitor ? 'lockedBounds' : 'followActive'
   });
 
   const totalSlots = Math.max(1, (keepExternalAnchor ? 1 : 0) + orderedCarriers.length);
 
-  const rects = computeAlignedPositions({
-    anchorBounds: fallbackBounds,
-    count: totalSlots,
-    workArea,
-    gap: tileOpts.gap,
-    winBorderComp: opts.winBorderComp,
-    wrapMode: tileOpts.wrapMode
+  const { rects, workArea, error } = planDefaultRule({
+    rule: preset.defaultRule, displays: state.displays, activeBounds: anchorSummary,
+    count: totalSlots, winBorderComp: opts.winBorderComp, keepExternalAnchor,
+    restoreActiveWindow: Boolean(anchorCarrier || canReuseBlankAnchor)
   });
-
+  els.monitorMeta.textContent = `(${workArea.width}×${workArea.height})`;
   const overflowCount = rects.filter((r) => r.overflowed).length;
-  if (overflowCount > 0) {
-    els.overflowBadge.textContent = `超出叠放 ${overflowCount} 个`;
+  if (error || overflowCount > 0) {
+    els.overflowBadge.textContent = error || `超出叠放 ${overflowCount} 个`;
     els.overflowBadge.classList.remove('hidden');
   } else {
     els.overflowBadge.classList.add('hidden');
@@ -1381,11 +1387,16 @@ function bindEvents() {
   els.lockW.addEventListener('input', handleLockedInput);
   els.lockH.addEventListener('input', handleLockedInput);
 
-  const handleOptionChange = () => {
+  const handleTileChange = () => {
     setPresetTileOpts(getActivePreset(), {
       gap: Number(els.optGap.value) || 0,
       wrapMode: els.optWrapMode.value
     });
+    saveWorkspaceNow();
+    render();
+  };
+
+  const handleOptionChange = () => {
     state.workspace.options.winBorderComp = els.optWinBorderComp.checked;
     state.workspace.options.reuseBlankAnchor = els.optReuseBlankAnchor.checked;
     state.workspace.options.minimizeUnselected = els.optMinimizeUnselected.checked;
@@ -1393,8 +1404,8 @@ function bindEvents() {
     render();
   };
 
-  els.optGap.addEventListener('input', handleOptionChange);
-  els.optWrapMode.addEventListener('change', handleOptionChange);
+  els.optGap.addEventListener('input', handleTileChange);
+  els.optWrapMode.addEventListener('change', handleTileChange);
   els.optWinBorderComp.addEventListener('change', handleOptionChange);
   els.optReuseBlankAnchor.addEventListener('change', handleOptionChange);
   els.optMinimizeUnselected.addEventListener('change', handleOptionChange);
@@ -1653,7 +1664,6 @@ function bindEvents() {
       for (const [tabId, tab] of state.liveTabMap.entries()) {
         liveTabWindowMap.set(tabId, tab.windowId);
       }
-      const tileOpts = getPresetTileOpts(preset);
       const {
         anchorBoundsOverride,
         selectedWindowIds,
@@ -1671,7 +1681,8 @@ function bindEvents() {
           anchorWindowId: anchorWinId,
           anchorBoundsOverride,
           windowIds: selectedWindowIds,
-          options: { ...state.workspace.options, gap: tileOpts.gap, wrapMode: tileOpts.wrapMode },
+          options: state.workspace.options,
+          defaultRule: preset.defaultRule,
           includeAnchorInLayout,
           allowAllFallback: false
         }
@@ -1813,16 +1824,20 @@ function bindEvents() {
       }
     }
     if (changes[STORAGE_KEYS.WORKSPACE]?.newValue) {
-      const incoming = validateAndNormalizeWorkspaceImport(changes[STORAGE_KEYS.WORKSPACE].newValue);
-      const rawIncoming = JSON.stringify(incoming);
-      const rawRaw = JSON.stringify(changes[STORAGE_KEYS.WORKSPACE].newValue);
-      if (pendingSelfWrites.workspace.has(rawRaw) || pendingSelfWrites.workspace.has(rawIncoming)) {
-        pendingSelfWrites.workspace.delete(rawRaw);
-        pendingSelfWrites.workspace.delete(rawIncoming);
-      } else if (rawIncoming !== JSON.stringify(state.workspace)) {
-        state.workspace = incoming;
-        syncOptionInputsFromState();
-        shouldRender = true;
+      try {
+        const incoming = validateAndNormalizeWorkspaceImport(changes[STORAGE_KEYS.WORKSPACE].newValue);
+        const rawIncoming = JSON.stringify(incoming);
+        const rawRaw = JSON.stringify(changes[STORAGE_KEYS.WORKSPACE].newValue);
+        if (pendingSelfWrites.workspace.has(rawRaw) || pendingSelfWrites.workspace.has(rawIncoming)) {
+          pendingSelfWrites.workspace.delete(rawRaw);
+          pendingSelfWrites.workspace.delete(rawIncoming);
+        } else if (rawIncoming !== JSON.stringify(state.workspace)) {
+          state.workspace = incoming;
+          syncOptionInputsFromState();
+          shouldRender = true;
+        }
+      } catch (err) {
+        console.warn('[sidepanel] 忽略无效的存储配置更新:', err);
       }
     }
     if (shouldRender) {

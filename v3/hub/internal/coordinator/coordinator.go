@@ -22,7 +22,7 @@ var DefaultWorkArea = model.Rect{Left: 0, Top: 0, Width: 1920, Height: 1040}
 
 type ZOrderTarget struct {
 	ProfileUID string
-	CarrierID string
+	CarrierID  string
 }
 
 type PlanResult struct {
@@ -125,6 +125,29 @@ func ResolveDisplayByIndex(displays []model.DisplayInfo, displayIndex int) (int,
 	return 0, displayWorkArea(displays[0])
 }
 
+func stripDisplaySizeSuffix(label string) string {
+	s := strings.TrimSpace(label)
+	idx := strings.LastIndex(s, " (")
+	if idx <= 0 || !strings.HasSuffix(s, ")") {
+		return s
+	}
+	inner := s[idx+2 : len(s)-1]
+	sep := strings.IndexAny(inner, "×x")
+	if sep <= 0 {
+		return s
+	}
+	sepLen := 1
+	if strings.HasPrefix(inner[sep:], "×") {
+		sepLen = len("×")
+	}
+	w, err1 := strconv.Atoi(inner[:sep])
+	h, err2 := strconv.Atoi(inner[sep+sepLen:])
+	if err1 == nil && err2 == nil && w > 0 && h > 0 {
+		return strings.TrimSpace(s[:idx])
+	}
+	return s
+}
+
 // ResolveDisplay matches a stable DisplayRef against live displays using 3-tier priority:
 // 1. Primary flag -> 2. Label + logical dimensions -> 3. FallbackIndex (or primary fallback with missing=true).
 func ResolveDisplay(displays []model.DisplayInfo, ref model.DisplayRef) (int, model.Rect, bool) {
@@ -144,16 +167,20 @@ func ResolveDisplay(displays []model.DisplayInfo, ref model.DisplayRef) (int, mo
 
 	// Priority 2: Label + logical (Width, Height) match
 	if nr.Label != "" {
+		nrBase := stripDisplaySizeSuffix(nr.Label)
 		for idx, d := range displays {
-			if strings.TrimSpace(d.Label) != nr.Label {
+			dLabel := strings.TrimSpace(d.Label)
+			if dLabel != nr.Label && stripDisplaySizeSuffix(dLabel) != nrBase {
 				continue
 			}
 			wa := displayWorkArea(d)
 			if nr.Width > 0 && nr.Height > 0 {
-				if wa.Width == nr.Width && wa.Height == nr.Height {
+				if (wa.Width == nr.Width && wa.Height == nr.Height) ||
+					(d.Bounds.Width == nr.Width && d.Bounds.Height == nr.Height) {
 					return idx, wa, false
 				}
-				if d.Bounds.Width == nr.Width && d.Bounds.Height == nr.Height {
+				if (wa.Width == nr.Width && absInt(wa.Height-nr.Height) <= 120) ||
+					(d.Bounds.Width == nr.Width && absInt(d.Bounds.Height-nr.Height) <= 120) {
 					return idx, wa, false
 				}
 				continue
@@ -174,6 +201,19 @@ func ResolveDisplay(displays []model.DisplayInfo, ref model.DisplayRef) (int, mo
 	}
 	idx, wa := ResolveDisplayByIndex(displays, -1)
 	return idx, wa, true
+}
+
+// DeriveZoneKeyForDisplays resolves live display references to a canonical index before hashing,
+// so equivalent rules targeting the same physical monitor merge cleanly across display ref variants.
+func DeriveZoneKeyForDisplays(rule model.ZoneRule, displays []model.DisplayInfo) string {
+	nr := model.NormalizeZoneRule(rule)
+	if nr.Anchor.Type == "monitorArea" && nr.Anchor.MonitorArea != nil && len(displays) > 0 {
+		dispIdx, _, missing := ResolveDisplay(displays, nr.Anchor.MonitorArea.Display)
+		if !missing {
+			nr.Anchor.MonitorArea.Display = model.DisplayRefForIndex(dispIdx)
+		}
+	}
+	return model.DeriveZoneKey(nr)
 }
 
 func resolveFollowAnchor(profiles []model.LiveProfile) *model.Rect {
@@ -235,27 +275,13 @@ func anchorVisualPos(rule model.ZoneRule, displays []model.DisplayInfo) (dispIdx
 	}
 }
 
-// CompareWindowUnits defines the deterministic total order inside a zone:
-// explicit fractional Rank comes before inherited empty Rank, then lexicographic Rank,
-// then ProfileUID, then CarrierKey.
+// CompareWindowUnits sorts by effective rank, with deterministic ties for duplicates.
 func CompareWindowUnits(a, b model.WindowUnit) int {
-	aHas := model.IsValidRank(a.Rank)
-	bHas := model.IsValidRank(b.Rank)
-	if aHas != bHas {
-		if aHas {
-			return -1
-		}
-		return 1
-	}
-	if aHas && a.Rank != b.Rank {
-		return strings.Compare(a.Rank, b.Rank)
+	if a.SortRank != b.SortRank {
+		return strings.Compare(a.SortRank, b.SortRank)
 	}
 	if a.ProfileUID != b.ProfileUID {
 		return strings.Compare(a.ProfileUID, b.ProfileUID)
-	}
-	// Preserve intra-profile preset declaration / OrderPriority order for unranked inherited units.
-	if !aHas && !bHas {
-		return 0
 	}
 	return strings.Compare(a.CarrierID, b.CarrierID)
 }
@@ -374,15 +400,25 @@ func ProjectWindowUnits(profiles []model.LiveProfile, draftZones []model.LayoutZ
 			if rule.Strategy.Type != "freeform" {
 				unit.FreeformRect = nil
 			}
-			zoneKey := model.DeriveZoneKey(rule)
+			zoneKey := DeriveZoneKeyForDisplays(rule, displays)
 			unit.ZoneID = zoneKey
 			unit.Rank = rank
+			unit.SortRank = rank
+			if unit.SortRank == "" {
+				unit.SortRank = model.InheritedRank(p.UID, idx)
+			}
 
 			b, exists := bucketMap[zoneKey]
 			if !exists {
+				repRule := rule
+				if repRule.Anchor.Type == "monitorArea" && repRule.Anchor.MonitorArea != nil {
+					if dispIdx, _, missing := ResolveDisplay(displays, repRule.Anchor.MonitorArea.Display); !missing && dispIdx >= 0 && dispIdx < len(displays) {
+						repRule.Anchor.MonitorArea.Display = model.DisplayRefFromInfo(displays[dispIdx], dispIdx)
+					}
+				}
 				b = &zoneBucket{
 					key:   zoneKey,
-					rep:   rule,
+					rep:   repRule,
 					units: make([]model.WindowUnit, 0, 4),
 				}
 				bucketMap[zoneKey] = b
@@ -478,8 +514,10 @@ func ComputeGridPositions(bounds model.Rect, cols, rows, count, gap int, winBord
 
 	totalVisW := waWidth - gap*(cols-1)
 	totalVisH := waHeight - gap*(rows-1)
-	visW := max(180, totalVisW/cols)
-	visH := max(140, totalVisH/rows)
+	minVisW := max(180, 200-compX)
+	minVisH := max(140, 150-compY)
+	visW := max(minVisW, totalVisW/cols)
+	visH := max(minVisH, totalVisH/rows)
 
 	cellW := visW + compX
 	cellH := visH + compY
@@ -909,7 +947,7 @@ func PlanZones(settings model.HubSettings, profiles []model.LiveProfile, draftZo
 			for j := len(proj.Units) - 1; j >= 0; j-- {
 				targets = append(targets, ZOrderTarget{
 					ProfileUID: proj.Units[j].ProfileUID,
-					CarrierID: proj.Units[j].CarrierID,
+					CarrierID:  proj.Units[j].CarrierID,
 				})
 			}
 			zOrderByZone[proj.Zone.ID] = targets

@@ -134,7 +134,7 @@
       </div>
 
       <div class="drawer-subbar">
-        <span class="drawer-subbar-hint">配置迁移（不改备注名与 Hub 排版区）</span>
+        <span class="drawer-subbar-hint">配置迁移（不改备注名）</span>
         <div class="section-actions">
           <button type="button" class="btn btn-subtle btn-xs" id="btnDrawerCopyConfig">复制到其他号…</button>
           <button type="button" class="btn btn-subtle btn-xs" id="btnDrawerIO">导入 / 导出</button>
@@ -165,7 +165,7 @@
             <div class="copy-target-list" id="copyTargetList"></div>
           </div>
           <div class="tool-panel-footer">
-            <span class="batch-preview-line">仅复制方案与网址，保留备注名与分区</span>
+            <span class="batch-preview-line">仅复制方案与网址，不带源号 Hub 分区与排序</span>
             <button type="button" class="btn btn-primary btn-xs" id="btnCopyApply">确认复制</button>
           </div>
         </div>
@@ -195,7 +195,7 @@
             <textarea id="drawerIOJsonText" class="textarea-control mono" rows="6" placeholder="此处显示当前单号标准 JSON，或粘贴/读取待导入的配置 JSON"></textarea>
           </div>
           <div class="tool-panel-footer">
-            <span class="batch-preview-line">导入仅覆盖方案与网址，保留备注名与分区</span>
+            <span class="batch-preview-line">导入将按 JSON 覆盖方案、网址及备份中的分区，保留备注名</span>
             <button type="button" class="btn btn-primary btn-xs" id="btnDrawerImportApply">覆盖导入到此号</button>
           </div>
         </div>

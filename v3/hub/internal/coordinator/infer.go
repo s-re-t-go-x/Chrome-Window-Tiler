@@ -1,6 +1,7 @@
 package coordinator
 
 import (
+	"maps"
 	"math"
 	"sort"
 
@@ -8,7 +9,7 @@ import (
 )
 
 type CapturedCarrier struct {
-	CarrierID  string      `json:"carrierId"`
+	CarrierID   string      `json:"carrierId"`
 	Selected    bool        `json:"selected"`
 	Bound       bool        `json:"bound"`
 	WindowState string      `json:"windowState"`
@@ -28,10 +29,11 @@ type InferProfileResult struct {
 	CapturedWindows    int
 	ZoneCount          int
 	UnboundWindowCount int
+	sampledBounds      map[string]model.Rect
 }
 
 type sampledCarrier struct {
-	CarrierID    string
+	CarrierID     string
 	Bounds        model.Rect
 	NormalizedMax bool
 }
@@ -251,7 +253,7 @@ func displayRefAt(displays []model.DisplayInfo, dispIdx int) model.DisplayRef {
 	return model.DisplayRefForIndex(dispIdx)
 }
 
-func verifyRuleAgainstBucket(rule model.ZoneRule, bucket []sampledCarrier, dispIdx int, displays []model.DisplayInfo, winBorderComp bool) ([]int, bool) {
+func verifyRuleAgainstBucket(rule model.ZoneRule, bucket []sampledCarrier, dispIdx int, displays []model.DisplayInfo, winBorderComp, sparseGrid bool) ([]int, bool) {
 	nr := model.NormalizeZoneRule(rule)
 	if nr.Strategy.Type == "freeform" || nr.Anchor.Type == "followActive" {
 		return nil, false
@@ -265,23 +267,15 @@ func verifyRuleAgainstBucket(rule model.ZoneRule, bucket []sampledCarrier, dispI
 		Strategy: nr.Strategy,
 	}
 
-	if nr.Strategy.Type == "grid" && nr.Strategy.Grid != nil {
-		capacity := nr.Strategy.Grid.Cols * nr.Strategy.Grid.Rows
-		if capacity < len(bucket) {
-			return nil, false
-		}
-		allCellsUnits := make([]model.WindowUnit, capacity)
-		rects, _, _, _ := ResolveZoneRects(lz, allCellsUnits, displays, winBorderComp, nil)
-		return matchWindowsToRects(bucket, layoutRectsToRects(rects))
+	count := len(bucket)
+	if sparseGrid && nr.Strategy.Grid != nil {
+		count = nr.Strategy.Grid.Cols * nr.Strategy.Grid.Rows
 	}
-
-	units := make([]model.WindowUnit, len(bucket))
+	units := make([]model.WindowUnit, count)
 	rects, _, _, _ := ResolveZoneRects(lz, units, displays, winBorderComp, nil)
-	if nr.Strategy.Type == "cascade" {
-		for _, r := range rects {
-			if r.Overflowed {
-				return nil, false
-			}
+	for _, r := range rects {
+		if r.Overflowed {
+			return nil, false
 		}
 	}
 	return matchWindowsToRects(bucket, layoutRectsToRects(rects))
@@ -438,17 +432,30 @@ func tryInferBucketRule(
 	displays []model.DisplayInfo,
 	winBorderComp bool,
 	priorCands []model.ZoneRule,
+	allowSparseGrid bool,
 ) (model.ZoneRule, []int, bool) {
+	// Sparse matches are provisional until the full desktop plan verifies them.
+	var sparseRule model.ZoneRule
+	var sparseOrders []int
+	verifyCandidate := func(cand model.ZoneRule) ([]int, bool) {
+		orders, ok := verifyRuleAgainstBucket(cand, bucket, dispIdx, displays, winBorderComp, false)
+		if !ok && allowSparseGrid && sparseOrders == nil && cand.Strategy.Type == "grid" {
+			if candidateOrders, matched := verifyRuleAgainstBucket(cand, bucket, dispIdx, displays, winBorderComp, true); matched {
+				sparseRule, sparseOrders = cand, candidateOrders
+			}
+		}
+		return orders, ok
+	}
 	// Step 3.0: Prior rules first (for m >= 1)
 	for _, cand := range priorCands {
-		if orders, ok := verifyRuleAgainstBucket(cand, bucket, dispIdx, displays, winBorderComp); ok {
+		if orders, ok := verifyCandidate(cand); ok {
 			return cand, orders, true
 		}
 	}
 
 	m := len(bucket)
 	if m < 2 {
-		return model.ZoneRule{}, nil, false
+		return sparseRule, sparseOrders, sparseOrders != nil
 	}
 
 	// Step 3.1: Stack
@@ -457,7 +464,7 @@ func tryInferBucketRule(
 			Anchor:   model.ZoneAnchor{Type: "monitorArea", MonitorArea: &model.MonitorAreaAnchor{Display: displayRefAt(displays, dispIdx), AreaPreset: "full"}},
 			Strategy: model.ZoneStrategy{Type: "stack"},
 		})
-		if orders, ok := verifyRuleAgainstBucket(cand, bucket, dispIdx, displays, winBorderComp); ok {
+		if orders, ok := verifyCandidate(cand); ok {
 			return cand, orders, true
 		}
 	}
@@ -466,7 +473,7 @@ func tryInferBucketRule(
 		Anchor:   model.ZoneAnchor{Type: "fixedRect", FixedRect: &b0},
 		Strategy: model.ZoneStrategy{Type: "stack"},
 	})
-	if orders, ok := verifyRuleAgainstBucket(stackCand, bucket, dispIdx, displays, winBorderComp); ok {
+	if orders, ok := verifyCandidate(stackCand); ok {
 		return stackCand, orders, true
 	}
 
@@ -497,9 +504,9 @@ func tryInferBucketRule(
 				Anchor:   model.ZoneAnchor{Type: "fixedRect", FixedRect: &d0},
 				Strategy: model.ZoneStrategy{Type: "cascade", Cascade: &model.CascadeStrategy{OffsetX: sc.x, OffsetY: sc.y}},
 			})
-			if _, ok := verifyRuleAgainstBucket(cand, diagSorted, dispIdx, displays, winBorderComp); ok {
+			if _, ok := verifyRuleAgainstBucket(cand, diagSorted, dispIdx, displays, winBorderComp, false); ok {
 				// Recompute orders mapped back to original bucket order
-				orders, ok2 := verifyRuleAgainstBucket(cand, bucket, dispIdx, displays, winBorderComp)
+				orders, ok2 := verifyCandidate(cand)
 				if ok2 {
 					return cand, orders, true
 				}
@@ -509,7 +516,7 @@ func tryInferBucketRule(
 
 	_, _, compX, compY := borderOffsets(winBorderComp)
 
-	// Step 3.3: Grid (supports partial row/column occupancy)
+	// Step 3.3: Grid (the replayed positions must match the capture)
 	sumW, sumH := 0, 0
 	for _, c := range bucket {
 		sumW += c.Bounds.Width
@@ -520,24 +527,6 @@ func tryInferBucketRule(
 	visW := max(40, avgW-compX)
 	visH := max(40, avgH-compY)
 	gridGaps := estimateGridGapList(bucket, visW, visH)
-
-	isDensePrefix := func(orders []int) bool {
-		if len(orders) == 0 {
-			return false
-		}
-		seen := make([]bool, len(orders))
-		for _, o := range orders {
-			if o < 0 || o >= len(orders) || seen[o] {
-				return false
-			}
-			seen[o] = true
-		}
-		return true
-	}
-
-	var fallbackRule model.ZoneRule
-	var fallbackOrders []int
-	hasFallback := false
 
 	for _, preset := range []string{"full", "leftHalf", "rightHalf"} {
 		area := sliceMonitorArea(wa, preset)
@@ -553,20 +542,14 @@ func tryInferBucketRule(
 				Anchor:   model.ZoneAnchor{Type: "monitorArea", MonitorArea: &model.MonitorAreaAnchor{Display: displayRefAt(displays, dispIdx), AreaPreset: preset}},
 				Strategy: model.ZoneStrategy{Type: "grid", Grid: &model.GridStrategy{Cols: cols, Rows: rows, Gap: gap}},
 			})
-			if orders, ok := verifyRuleAgainstBucket(cand, bucket, dispIdx, displays, winBorderComp); ok {
-				if isDensePrefix(orders) {
-					return cand, orders, true
-				}
-				if !hasFallback {
-					fallbackRule = cand
-					fallbackOrders = orders
-					hasFallback = true
-				}
+			if orders, ok := verifyCandidate(cand); ok {
+				return cand, orders, true
 			}
 		}
 	}
-	if hasFallback {
-		return fallbackRule, fallbackOrders, true
+
+	if sparseOrders != nil {
+		return sparseRule, sparseOrders, true
 	}
 
 	// Step 3.4: Tile (fixedRect + tile)
@@ -578,7 +561,7 @@ func tryInferBucketRule(
 				Anchor:   model.ZoneAnchor{Type: "fixedRect", FixedRect: &tb0},
 				Strategy: model.ZoneStrategy{Type: "tile", Tile: &model.TileStrategy{Gap: gap, WrapMode: wrapMode}},
 			})
-			if orders, ok := verifyRuleAgainstBucket(cand, bucket, dispIdx, displays, winBorderComp); ok {
+			if orders, ok := verifyCandidate(cand); ok {
 				return cand, orders, true
 			}
 		}
@@ -595,6 +578,17 @@ func InferProfileLayout(
 	winBorderComp bool,
 	existingOnlineRules []model.ZoneRule,
 ) InferProfileResult {
+	return inferProfileLayout(profile, captured, displays, winBorderComp, existingOnlineRules, false)
+}
+
+func inferProfileLayout(
+	profile model.LiveProfile,
+	captured CaptureBoundsPayload,
+	displays []model.DisplayInfo,
+	winBorderComp bool,
+	existingOnlineRules []model.ZoneRule,
+	allowSparseGrid bool,
+) InferProfileResult {
 	if len(displays) == 0 {
 		displays = []model.DisplayInfo{{
 			ID:       0,
@@ -607,7 +601,7 @@ func InferProfileLayout(
 
 	byDisplay := make(map[int][]sampledCarrier)
 	unsampledSelected := make([]string, 0)
-	totalSampled := 0
+	sampled := make(map[string]model.Rect, len(captured.Carriers))
 
 	for _, c := range captured.Carriers {
 		if !c.Selected {
@@ -626,14 +620,14 @@ func InferProfileLayout(
 			normalizedMax = true
 		}
 		byDisplay[dispIdx] = append(byDisplay[dispIdx], sampledCarrier{
-			CarrierID:    c.CarrierID,
+			CarrierID:     c.CarrierID,
 			Bounds:        bounds,
 			NormalizedMax: normalizedMax,
 		})
-		totalSampled++
+		sampled[c.CarrierID] = bounds
 	}
 
-	if totalSampled == 0 {
+	if len(sampled) == 0 {
 		return InferProfileResult{
 			Changed:            false,
 			UnboundWindowCount: captured.UnboundWindowCount,
@@ -646,7 +640,7 @@ func InferProfileLayout(
 	}
 	sort.Ints(dispIndices)
 
-	patch := make(map[string]model.HubCarrierMeta, totalSampled+len(unsampledSelected))
+	patch := make(map[string]model.HubCarrierMeta, len(sampled)+len(unsampledSelected))
 	zones := make([]inferredZone, 0)
 
 	for _, dispIdx := range dispIndices {
@@ -657,7 +651,7 @@ func InferProfileLayout(
 
 		scatter := make([]sampledCarrier, 0)
 		for _, bucket := range sizeBuckets {
-			rule, orders, ok := tryInferBucketRule(bucket, dispIdx, wa, displays, winBorderComp, priorCands)
+			rule, orders, ok := tryInferBucketRule(bucket, dispIdx, wa, displays, winBorderComp, priorCands, allowSparseGrid)
 			if !ok {
 				scatter = append(scatter, bucket...)
 				continue
@@ -748,8 +742,149 @@ func InferProfileLayout(
 	return InferProfileResult{
 		Changed:            true,
 		PlacementsPatch:    patch,
-		CapturedWindows:    totalSampled,
+		CapturedWindows:    len(sampled),
+		sampledBounds:      sampled,
 		ZoneCount:          len(zones),
 		UnboundWindowCount: captured.UnboundWindowCount,
 	}
+}
+
+func applyInferResultsToProjected(profiles []model.LiveProfile, results map[string]InferProfileResult) []model.LiveProfile {
+	projected := append([]model.LiveProfile(nil), profiles...)
+	for i, p := range projected {
+		result, ok := results[p.UID]
+		if !ok || !result.Changed {
+			continue
+		}
+		preset := model.ActivePreset(p.Workspace)
+		preset.Carriers = append([]model.Carrier(nil), preset.Carriers...)
+		for j := range preset.Carriers {
+			carrier := &preset.Carriers[j]
+			if placement, patched := result.PlacementsPatch[carrier.ID]; patched {
+				carrier.Ext = maps.Clone(carrier.Ext)
+				carrier.SetHubMeta(&placement)
+			}
+		}
+		projected[i].Workspace.Presets = []model.Preset{preset}
+		projected[i].Workspace.ActivePresetID = preset.ID
+	}
+	return projected
+}
+
+func findMismatchedCaptureZones(plan PlanResult, results map[string]InferProfileResult) ([]model.ZoneProjection, map[string]bool) {
+	mismatched := make([]model.ZoneProjection, 0)
+	affectedUIDs := make(map[string]bool)
+	for _, zone := range plan.ZoneProjections {
+		if zone.Zone.Strategy.Type == "freeform" {
+			continue
+		}
+		hasMismatch := false
+		for _, u := range zone.Units {
+			if bounds, ok := results[u.ProfileUID].sampledBounds[u.CarrierID]; ok &&
+				(u.TargetRect.Overflowed || !rectsWithinTol(u.TargetRect.Rect, bounds, inferMatchTolPx)) {
+				hasMismatch = true
+				break
+			}
+		}
+		if !hasMismatch {
+			continue
+		}
+		mismatched = append(mismatched, zone)
+		for _, u := range zone.Units {
+			if res, ok := results[u.ProfileUID]; ok && res.Changed {
+				affectedUIDs[u.ProfileUID] = true
+			}
+		}
+	}
+	return mismatched, affectedUIDs
+}
+
+// InferDesktopLayouts validates proposed zones with all participating profiles
+// before choosing the placement patches to persist.
+func InferDesktopLayouts(
+	settings model.HubSettings,
+	profiles []model.LiveProfile,
+	displays []model.DisplayInfo,
+	captures map[string]CaptureBoundsPayload,
+	existingRules []model.ZoneRule,
+) map[string]InferProfileResult {
+	results := make(map[string]InferProfileResult, len(captures))
+	profilesByUID := make(map[string]model.LiveProfile, len(profiles))
+	for _, p := range profiles {
+		profilesByUID[p.UID] = p
+		capture, ok := captures[p.UID]
+		if !ok {
+			continue
+		}
+		results[p.UID] = inferProfileLayout(p, capture, displays, settings.Global.WinBorderComp, existingRules, true)
+	}
+
+	plan := PlanZones(settings, applyInferResultsToProjected(profiles, results), nil, displays, "")
+	mismatchedZones, affectedUIDs := findMismatchedCaptureZones(plan, results)
+	if len(mismatchedZones) > 0 && len(affectedUIDs) > 0 {
+		// Re-infer affected profiles without sparse grid guesses so regular fixedRect+tile layouts can succeed.
+		for uid := range affectedUIDs {
+			if p, ok := profilesByUID[uid]; ok {
+				if capture, hasCap := captures[uid]; hasCap {
+					results[uid] = inferProfileLayout(p, capture, displays, settings.Global.WinBorderComp, existingRules, false)
+				}
+			}
+		}
+		plan = PlanZones(settings, applyInferResultsToProjected(profiles, results), nil, displays, "")
+		mismatchedZones, _ = findMismatchedCaptureZones(plan, results)
+	}
+
+	for _, zone := range mismatchedZones {
+		// Moving only mismatches would change the dense indices for other captured windows.
+		fallbackRuleByProfile := make(map[string]model.ZoneRule)
+		for _, u := range zone.Units {
+			result, hasRes := results[u.ProfileUID]
+			if !hasRes || !result.Changed {
+				continue
+			}
+			bounds, ok := result.sampledBounds[u.CarrierID]
+			if !ok {
+				continue
+			}
+			dispIdx, wa := FindDisplayForBounds(bounds, displays)
+			rule := model.NormalizeZoneRule(model.ZoneRule{
+				Name: zone.Zone.Name,
+				Anchor: model.ZoneAnchor{Type: "monitorArea", MonitorArea: &model.MonitorAreaAnchor{
+					Display: displayRefAt(displays, dispIdx), AreaPreset: "full",
+				}},
+				Strategy: model.ZoneStrategy{Type: "freeform"},
+			})
+			bounds.Left -= wa.Left
+			bounds.Top -= wa.Top
+			placement := result.PlacementsPatch[u.CarrierID]
+			placement.Rule = &rule
+			placement.FreeformRect = &bounds
+			result.PlacementsPatch[u.CarrierID] = placement
+			if _, exists := fallbackRuleByProfile[u.ProfileUID]; !exists {
+				fallbackRuleByProfile[u.ProfileUID] = rule
+			}
+		}
+		// Keep unsampled carriers from the same captured profile in the fallback freeform zone
+		// instead of leaving them behind in an orphaned provisional grid zone.
+		for _, u := range zone.Units {
+			result, hasRes := results[u.ProfileUID]
+			if !hasRes || !result.Changed {
+				continue
+			}
+			if _, sampledOK := result.sampledBounds[u.CarrierID]; sampledOK {
+				continue
+			}
+			rule, hasFallback := fallbackRuleByProfile[u.ProfileUID]
+			if !hasFallback {
+				continue
+			}
+			if placement, inPatch := result.PlacementsPatch[u.CarrierID]; inPatch {
+				rCopy := rule
+				placement.Rule = &rCopy
+				placement.FreeformRect = nil
+				result.PlacementsPatch[u.CarrierID] = placement
+			}
+		}
+	}
+	return results
 }

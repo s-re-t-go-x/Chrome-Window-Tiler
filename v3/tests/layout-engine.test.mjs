@@ -4,6 +4,8 @@ import {
   STORAGE_KEYS,
   findDisplayForBounds,
   computeAlignedPositions,
+  computeGridPositions,
+  planDefaultRule,
   normalizeUrl,
   normCompareUrl,
   parseUrlLines,
@@ -287,6 +289,7 @@ test('buildWorkspaceCarriers returns unified carriers in exact order and skips e
 
 test('validateAndNormalizeWorkspaceImport validates JSON and strips runtime fields while preserving ext', () => {
   const raw = JSON.stringify({
+    version: 3,
     presets: [
       {
         id: 'p1',
@@ -305,6 +308,13 @@ test('validateAndNormalizeWorkspaceImport validates JSON and strips runtime fiel
 
   assert.throws(() => validateAndNormalizeWorkspaceImport('{bad json'), /JSON/);
   assert.throws(() => validateAndNormalizeWorkspaceImport({ presets: [] }), /presets/);
+});
+
+test('validateAndNormalizeWorkspaceImport rejects legacy and unversioned backups', () => {
+  const presets = [{ id: 'p1', independentSlots: [{ id: 's1', url: 'https://example.com' }] }];
+  assert.throws(() => validateAndNormalizeWorkspaceImport({ version: 2, presets }), /不支持导入 v2.*v3/);
+  assert.throws(() => validateAndNormalizeWorkspaceImport({ version: 4, presets }), /不支持导入 v4.*v3/);
+  assert.throws(() => validateAndNormalizeWorkspaceImport({ presets }), /缺少有效的版本号/);
 });
 
 test('resolveLayoutPlanSlots excludes unchecked groups even when they host the anchor window', () => {
@@ -657,4 +667,43 @@ test('autoRebindSlotsByUrl separates distinct query params while ignoring tracki
   const rebound = autoRebindSlotsByUrl({ carriers, bindings: {}, liveTabs });
   assert.equal(rebound.sa, undefined);
   assert.equal(rebound.st?.tabId, 102);
+});
+
+test('computeGridPositions enforces 200x150 cell minimum without overlapping columns on dense grids', () => {
+  const rects = computeGridPositions({
+    bounds: { left: 0, top: 0, width: 1920, height: 1040 },
+    cols: 12,
+    rows: 12,
+    count: 24,
+    gap: 0,
+    winBorderComp: false
+  });
+  assert.equal(rects[0].width, 200);
+  assert.equal(rects[0].height, 150);
+  assert.ok(rects[1].left >= rects[0].left + rects[0].width, 'column 2 must not overlap column 1');
+});
+
+test('planDefaultRule clamps completely off-screen followActive anchor bounds back into work area', () => {
+  const displays = [
+    {
+      isPrimary: true,
+      name: '\\\\.\\DISPLAY1',
+      bounds: { left: 0, top: 0, width: 1920, height: 1080 },
+      workArea: { left: 0, top: 0, width: 1920, height: 1040 }
+    }
+  ];
+  const { rects } = planDefaultRule({
+    rule: {
+      name: '',
+      anchor: { type: 'followActive' },
+      strategy: { type: 'tile', tile: { gap: 0, wrapMode: 'anchor' } }
+    },
+    displays,
+    activeBounds: { left: -32000, top: -32000, width: 640, height: 520 },
+    count: 2,
+    winBorderComp: false
+  });
+  assert.equal(rects[0].left, 0);
+  assert.equal(rects[0].top, 0);
+  assert.equal(rects[1].left, 640);
 });

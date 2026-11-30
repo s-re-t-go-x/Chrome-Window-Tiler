@@ -53,9 +53,9 @@ func DisplayRefFromInfo(d DisplayInfo, idx int) DisplayRef {
 	if idx < 0 {
 		idx = 0
 	}
-	w, h := d.WorkArea.Width, d.WorkArea.Height
+	w, h := d.Bounds.Width, d.Bounds.Height
 	if w <= 0 || h <= 0 {
-		w, h = d.Bounds.Width, d.Bounds.Height
+		w, h = d.WorkArea.Width, d.WorkArea.Height
 	}
 	return DisplayRef{
 		Primary:       d.Primary,
@@ -336,6 +336,7 @@ type WindowUnit struct {
 	HasRuleOverride bool       `json:"hasRuleOverride,omitempty"`
 	ZoneID          string     `json:"zoneId"` // runtime derived zoneKey, or "none" when unassigned
 	Rank            string     `json:"rank,omitempty"`
+	SortRank        string     `json:"-"`
 	FreeformRect    *Rect      `json:"freeformRect,omitempty"`
 	TargetRect      LayoutRect `json:"targetRect"`
 }
@@ -1046,4 +1047,15 @@ func ClonePresetWithNewIDs(src Preset, existingNames map[string]bool) Preset {
 		DefaultRule: defRule,
 		Carriers:    carriers,
 	}
+}
+
+// CloneWorkspaceStrippingHubMeta normalizes src and removes all carrier.Ext["hub"] overrides/ranks.
+func CloneWorkspaceStrippingHubMeta(src Workspace) Workspace {
+	out := NormalizeWorkspace(src)
+	for pIdx := range out.Presets {
+		for cIdx := range out.Presets[pIdx].Carriers {
+			out.Presets[pIdx].Carriers[cIdx].SetHubMeta(nil)
+		}
+	}
+	return out
 }

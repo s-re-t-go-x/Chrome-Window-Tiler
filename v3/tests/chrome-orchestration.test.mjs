@@ -2,6 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import {
   STORAGE_KEYS,
+  planDefaultRule,
   executeWorkspaceLayout,
   alignExistingWindows,
   alignBoundCarriersByKey,
@@ -678,4 +679,123 @@ test('runSerializedWindowOp executes overlapping tasks strictly sequentially', a
   assert.equal(r1, 1);
   assert.equal(r2, 2);
   assert.deepEqual(trace, ['start-1', 'end-1', 'start-2', 'end-2']);
+});
+
+test('standalone default rule preview and execution agree on geometry', async (t) => {
+  const displays = [
+    { name: 'Primary', isPrimary: true, workArea: { left: 0, top: 0, width: 1920, height: 1040 } },
+    { name: 'Side', bounds: { left: -1600, top: 30, width: 1600, height: 1000 },
+      workArea: { left: -1600, top: 30, width: 1600, height: 960 } }
+  ];
+  const fixed = { type: 'fixedRect', fixedRect: { left: 120, top: 60, width: 814, height: 407 } };
+  const rightHalf = { type: 'monitorArea', monitorArea: {
+    display: { label: 'Side', width: 1600, height: 1000, fallbackIndex: 0 }, areaPreset: 'rightHalf'
+  } };
+  const grid = { type: 'grid', grid: { cols: 2, rows: 1 } };
+  const cases = [
+    ['fixed grid', fixed, grid, [[120, 60, 414, 407], [520, 60, 414, 407]]],
+    ['secondary right-half grid', rightHalf, grid, [[-807, 30, 414, 967], [-407, 30, 414, 967]]],
+    ['fixed stack', fixed, { type: 'stack' }, [[120, 60, 814, 407], [120, 60, 814, 407]]],
+    ['fixed cascade', fixed, { type: 'cascade', cascade: { offsetX: 36, offsetY: 18 } },
+      [[120, 60, 814, 407], [156, 78, 814, 407]]],
+    ['secondary tile with row limit', rightHalf, { type: 'tile', tile: { width: 310, height: 200, maxPerRow: 1, gap: 8 } },
+      [[-807, 30, 310, 200], [-807, 231, 310, 200]]]
+  ];
+  const geometry = (r) => [r.left, r.top, r.width, r.height];
+  for (const [name, anchor, strategy, expected] of cases) {
+    await t.test(name, async () => {
+      const { chromeMock, winList } = createChromeMock({ displays });
+      globalThis.chrome = chromeMock;
+      const rule = { anchor, strategy };
+      const preview = planDefaultRule({ rule, displays, count: 2 });
+      assert.deepEqual(preview.rects.map(geometry), expected);
+      const carriers = ['a', 'b'].map((id) => ({ id, selected: true, tabs: [{ id, url: `https://${id}.example/` }] }));
+      const result = await executeWorkspaceLayout({ preset: { carriers, defaultRule: rule } });
+      assert.equal(result.ok, true);
+      assert.deepEqual(winList.map(geometry), expected);
+
+      for (const win of winList) win.left = 999;
+      const aligned = await alignExistingWindows({ windowIds: winList.map((w) => w.id), defaultRule: rule, includeAnchorInLayout: false });
+      assert.equal(aligned.ok, true);
+      assert.deepEqual(winList.map(geometry), expected);
+    });
+  }
+});
+
+test('standalone freeform reports that Hub is required before mutating windows', async () => {
+  const { chromeMock, winList, store } = createChromeMock();
+  globalThis.chrome = chromeMock;
+  const defaultRule = { strategy: { type: 'freeform' } };
+  const carriers = [{ id: 'a', selected: true, tabs: [{ id: 'a', url: 'https://a.example/' }] }];
+  const preview = planDefaultRule({ rule: defaultRule, count: 1 });
+  const result = await executeWorkspaceLayout({ preset: { carriers, defaultRule } });
+  assert.match(preview.error, /Hub/);
+  assert.deepEqual(result, { ok: false, error: preview.error });
+  assert.deepEqual(winList, []);
+  assert.equal(store.size, 0);
+});
+
+test('followActive grid resizes a participating anchor and preserves an external anchor', async () => {
+  const active = { left: 50, top: 60, width: 800, height: 400 };
+  const rule = { anchor: { type: 'followActive' }, strategy: { type: 'grid', grid: { cols: 2, rows: 1 } } };
+  for (const external of [true, false]) {
+    const { chromeMock, winList } = createChromeMock({ windows: [
+      { id: 7, ...active, tabs: [{ id: 11, url: 'https://active.example/' }] }
+    ] });
+    globalThis.chrome = chromeMock;
+    const url = external ? 'https://other.example/' : 'https://active.example/';
+    const carriers = [{ id: 'c', selected: true, tabs: [{ id: 't', url }] }];
+    const preview = planDefaultRule({ rule, activeBounds: active, count: external ? 2 : 1, winBorderComp: false, keepExternalAnchor: external });
+    const result = await executeWorkspaceLayout({ preset: { defaultRule: rule, carriers }, anchorWindowId: 7, options: { winBorderComp: false } });
+    assert.equal(result.ok, true);
+    assert.equal(winList[0].width, external ? 800 : 400);
+    assert.deepEqual(winList.map(({ left, top, width, height }) => ({ left, top, width, height })),
+      preview.rects.map(({ overflowed, ...rect }) => rect));
+  }
+});
+
+test('standalone monitor references preserve Hub labels and primary-first fallback indices', () => {
+  const displays = [
+    { name: '\\\\.\\DISPLAY2', workArea: { left: -1600, top: 0, width: 1600, height: 960 } },
+    { name: 'Main', isPrimary: true, workArea: { left: 0, top: 0, width: 1920, height: 1040 } },
+    { name: 'Wide', workArea: { left: 1920, top: -100, width: 2000, height: 900 } }
+  ];
+  for (const [ref, left] of [
+    [{ fallbackIndex: 0 }, 0], [{ fallbackIndex: 1 }, -1600],
+    [{ label: '显示器 2 (1600×960)', width: 1600, height: 960, fallbackIndex: 2 }, -1600],
+    [{ label: 'Wide (2000×900)', fallbackIndex: 0 }, 1920]
+  ]) {
+    const rule = { anchor: { type: 'monitorArea', monitorArea: { display: ref } }, strategy: { type: 'stack' } };
+    assert.equal(planDefaultRule({ rule, displays, count: 1 }).workArea.left, left);
+  }
+});
+
+test('followActive restores only participating windows and withholds unknown restored geometry in preview', async () => {
+  const active = { left: -7, top: 0, width: 1934, height: 1047 };
+  const restored = { left: 20, top: 20, width: 640, height: 400 };
+  const rule = { anchor: { type: 'followActive' }, strategy: { type: 'stack' } };
+  const carrier = (id, selected) => ({ id, selected, tabs: [{ id, url: 'https://' + id + '.example/' }] });
+  for (const state of ['minimized', 'maximized', 'fullscreen']) {
+    const preview = planDefaultRule({ rule, activeBounds: { ...active, state }, count: 2, restoreActiveWindow: true });
+    assert.deepEqual(preview.rects, []);
+    assert.match(preview.error, /还原/);
+  }
+  for (const mode of ['participating', 'external', 'unchecked']) {
+    const { chromeMock, winList } = createChromeMock({ windows: [
+      { id: 7, ...active, state: 'maximized', tabs: [{ id: 11, url: 'https://active.example/' }] }
+    ] });
+    globalThis.chrome = chromeMock;
+    const update = chromeMock.windows.update;
+    chromeMock.windows.update = (id, props) => update(id, props.state === 'normal' ? { ...props, ...restored } : props);
+    const carriers = [carrier('other', true)];
+    if (mode !== 'external') carriers.unshift(carrier('active', mode === 'participating'));
+    const res = await executeWorkspaceLayout({ preset: { defaultRule: rule, carriers }, anchorWindowId: 7 });
+    assert.equal(res.ok, true);
+    const expected = mode === 'participating' ? restored : active;
+    assert.equal(winList[0].state, mode === 'participating' ? 'normal' : 'maximized');
+    for (const win of winList) {
+      const { left, top, width, height } = win;
+      assert.deepEqual({ left, top, width, height }, expected);
+    }
+  }
 });

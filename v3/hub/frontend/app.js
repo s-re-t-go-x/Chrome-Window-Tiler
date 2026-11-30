@@ -6,6 +6,7 @@ const state = {
   highlightProfileUid: null,
   zoneViewMode: localStorage.getItem('hub_zone_view_mode') === 'list' ? 'list' : 'grid',
   drawerProfileUid: null,
+  drawerGroupIds: new Set(),
   showBatchBox: false,
   showCopyPanel: false,
   showIOPanel: false,
@@ -282,6 +283,12 @@ function isEditingZoneInput() {
   return active.tagName === 'INPUT' || active.tagName === 'SELECT';
 }
 
+function isEditingProfileInput() {
+  const active = document.activeElement;
+  if (!active || !els.profilesList.contains(active)) return false;
+  return active.tagName === 'INPUT';
+}
+
 function getDrawerProfile() {
   if (!state.drawerProfileUid) return null;
   return (state.view?.profiles || []).find((p) => p.uid === state.drawerProfileUid) || null;
@@ -306,10 +313,12 @@ function isSlotDirty(profile, slot) {
   return normCompareUrl(target) !== normCompareUrl(b.lastAppliedUrl || '');
 }
 
-function formatZoneRuleSummary(zone) {
+function formatZoneRuleSummary(zone, displayIndex = null) {
   const a = zone.anchor || { type: 'monitorArea' };
   const s = zone.strategy || { type: 'grid' };
-  const dispIdx = a.monitorArea?.display?.fallbackIndex || 0;
+  const dispIdx = Number.isInteger(displayIndex) && displayIndex >= 0
+    ? displayIndex
+    : (a.monitorArea?.display?.fallbackIndex || 0);
   if (s.type === 'freeform') {
     return `屏${dispIdx + 1} · 自由坐标`;
   }
@@ -348,8 +357,10 @@ function applyIncomingView(view, preserveEditing = false) {
     showToast('当前编辑的 Profile 已离线', true);
   }
   renderHeader();
-  if (!preserveEditing || !isEditingZoneInput()) {
+  if (!preserveEditing || !isEditingProfileInput()) {
     renderProfiles();
+  }
+  if (!preserveEditing || !isEditingZoneInput()) {
     renderZones();
   }
   renderPreview();
@@ -575,7 +586,7 @@ function renderProfiles() {
   }
 }
 
-function buildZoneSettingsPanel(zone, displays, unitCount = 0) {
+function buildZoneSettingsPanel(zone, displays, unitCount = 0, displayIndex = null) {
   const panel = document.createElement('div');
   panel.className = 'zone-settings-panel';
 
@@ -597,8 +608,9 @@ function buildZoneSettingsPanel(zone, displays, unitCount = 0) {
         state.view = view;
         renderPreview();
         const activeKey = res?.activeZoneKey || zone.id;
+        const matchedZP = (view.zoneProjections || []).find((item) => item.zone?.id === activeKey);
         const cardHeaderPill = document.querySelector(`[data-zone-pill="${activeKey}"]`);
-        if (cardHeaderPill) cardHeaderPill.textContent = formatZoneRuleSummary(draft);
+        if (cardHeaderPill) cardHeaderPill.textContent = formatZoneRuleSummary(draft, matchedZP?.displayIndex ?? displayIndex);
         const cardHeaderName = document.querySelector(`[data-zone-name="${activeKey}"]`);
         if (cardHeaderName) cardHeaderName.textContent = draft.name || zone.displayName || zone.name;
       }
@@ -737,8 +749,8 @@ function buildZoneSettingsPanel(zone, displays, unitCount = 0) {
     return {
       primary: Boolean(d.primary),
       label: d.label || '',
-      width: d.workArea?.width || d.bounds?.width || 0,
-      height: d.workArea?.height || d.bounds?.height || 0,
+      width: d.bounds?.width || d.workArea?.width || 0,
+      height: d.bounds?.height || d.workArea?.height || 0,
       fallbackIndex: idx
     };
   };
@@ -747,7 +759,9 @@ function buildZoneSettingsPanel(zone, displays, unitCount = 0) {
   const anchorRow = document.createElement('div');
   anchorRow.className = 'zone-inline-row';
   if (draft.strategy.type === 'freeform' || draft.anchor.type === 'monitorArea') {
-    const curDispIdx = draft.anchor.monitorArea?.display?.fallbackIndex || 0;
+    const curDispIdx = Number.isInteger(displayIndex) && displayIndex >= 0 && displayIndex < displays.length
+      ? displayIndex
+      : (draft.anchor.monitorArea?.display?.fallbackIndex || 0);
     const dispSel = document.createElement('select');
     dispSel.className = 'select-control';
     displays.forEach((d, idx) => {
@@ -914,7 +928,8 @@ function buildZoneSettingsPanel(zone, displays, unitCount = 0) {
   return panel;
 }
 
-function bindUnitDropHandlers(el, unit, currentZoneId, currentZoneUnits, isGrid) {
+function bindUnitDropHandlers(el, unit, currentZoneId, isGrid) {
+  if (currentZoneId === 'none') return;
   el.addEventListener('dragover', (e) => {
     if (!state.dragUnit || state.dragUnit.unitId === unit.id) return;
     e.preventDefault();
@@ -937,13 +952,8 @@ function bindUnitDropHandlers(el, unit, currentZoneId, currentZoneUnits, isGrid)
     clearAllDragStates();
     if (draggedId === unit.id) return;
 
-    const ids = currentZoneUnits.map((u) => u.id).filter((id) => id !== draggedId);
-    const targetIdx = ids.indexOf(unit.id);
-    const insertIdx = isBefore ? Math.max(0, targetIdx) : targetIdx + 1;
-    ids.splice(insertIdx, 0, draggedId);
-
     try {
-      const view = await callHub('ReorderZoneUnits', currentZoneId, ids);
+      const view = await callHub('ReorderZoneUnits', currentZoneId, draggedId, unit.id, isBefore);
       applyIncomingView(view);
     } catch (err) {
       showToast(err?.message || String(err), true);
@@ -969,7 +979,7 @@ function createBoundPill(unit) {
   return boundPill;
 }
 
-function createZoneUnitGridCard(unit, idx, currentZoneId, currentZoneUnits) {
+function createZoneUnitGridCard(unit, idx, currentZoneId) {
   const card = document.createElement('div');
   const isEmphasized = Boolean(state.highlightProfileUid && unit.profileUid === state.highlightProfileUid);
   card.className = `zone-unit-card${isEmphasized ? ' is-emphasized' : ''}`;
@@ -989,7 +999,7 @@ function createZoneUnitGridCard(unit, idx, currentZoneId, currentZoneUnits) {
     clearAllDragStates();
   });
 
-  bindUnitDropHandlers(card, unit, currentZoneId, currentZoneUnits, true);
+  bindUnitDropHandlers(card, unit, currentZoneId, true);
 
   const topRow = document.createElement('div');
   topRow.className = 'unit-card-top';
@@ -1085,7 +1095,7 @@ function createZoneUnitGridCard(unit, idx, currentZoneId, currentZoneUnits) {
   return card;
 }
 
-function createZoneUnitRow(unit, currentZoneId, currentZoneUnits) {
+function createZoneUnitRow(unit, currentZoneId) {
   const row = document.createElement('div');
   const isEmphasized = Boolean(state.highlightProfileUid && unit.profileUid === state.highlightProfileUid);
   row.className = `zone-unit-row${isEmphasized ? ' is-emphasized' : ''}`;
@@ -1103,7 +1113,7 @@ function createZoneUnitRow(unit, currentZoneId, currentZoneUnits) {
     e.dataTransfer.setData('text/plain', unit.id);
   });
 
-  bindUnitDropHandlers(row, unit, currentZoneId, currentZoneUnits, false);
+  bindUnitDropHandlers(row, unit, currentZoneId, false);
 
   const profTag = document.createElement('span');
   profTag.className = 'unit-profile-tag';
@@ -1128,6 +1138,23 @@ function createZoneUnitRow(unit, currentZoneId, currentZoneUnits) {
   row.append(handle, profTag, main, createBoundPill(unit));
 
   if (currentZoneId !== 'none') {
+    if (unit.hasRuleOverride) {
+      const resetBtn = document.createElement('button');
+      resetBtn.type = 'button';
+      resetBtn.className = 'btn btn-subtle btn-xs';
+      resetBtn.textContent = '↺';
+      resetBtn.title = '恢复跟随单扩展默认规则（清空 Hub 覆写规则）';
+      resetBtn.addEventListener('click', async () => {
+        try {
+          const view = await callHub('ResetUnitRuleToDefault', unit.profileUid, unit.carrierId);
+          applyIncomingView(view);
+          showToast('已恢复跟随默认规则');
+        } catch (err) {
+          showToast(err?.message || String(err), true);
+        }
+      });
+      row.appendChild(resetBtn);
+    }
     const outBtn = document.createElement('button');
     outBtn.type = 'button';
     outBtn.className = 'btn btn-subtle btn-xs';
@@ -1167,11 +1194,11 @@ function createZoneUnitRow(unit, currentZoneId, currentZoneUnits) {
   return row;
 }
 
-function createZoneUnitItem(unit, idx, currentZoneId, currentZoneUnits) {
+function createZoneUnitItem(unit, idx, currentZoneId) {
   if (state.zoneViewMode === 'list') {
-    return createZoneUnitRow(unit, currentZoneId, currentZoneUnits);
+    return createZoneUnitRow(unit, currentZoneId);
   }
-  return createZoneUnitGridCard(unit, idx, currentZoneId, currentZoneUnits);
+  return createZoneUnitGridCard(unit, idx, currentZoneId);
 }
 
 function summarizeZoneProfiles(units) {
@@ -1229,13 +1256,12 @@ function renderZones() {
   for (const ms of suggestions) {
     const banner = document.createElement('div');
     banner.className = 'merge-suggestion-banner';
-    banner.style.cssText = 'display:flex;align-items:center;justify-content:space-between;gap:10px;padding:10px 12px;margin-bottom:10px;border-radius:10px;background:#eef4ff;border:1px solid #c7d9ff;font-size:12px;';
     const text = document.createElement('span');
     text.textContent = ms.reason || `发现 ${ms.zoneKeys.length} 个同尺寸平铺区，可一键合并`;
     const ctrl = document.createElement('div');
-    ctrl.style.cssText = 'display:flex;align-items:center;gap:8px;flex-shrink:0;';
+    ctrl.className = 'merge-suggestion-ctrl';
     const brkLbl = document.createElement('label');
-    brkLbl.style.cssText = 'display:flex;align-items:center;gap:4px;cursor:pointer;';
+    brkLbl.className = 'merge-suggestion-check';
     const brkChk = document.createElement('input');
     brkChk.type = 'checkbox';
     brkChk.checked = Boolean(ms.recommendedBreakByProfile);
@@ -1306,13 +1332,20 @@ function renderZones() {
     const pill = document.createElement('span');
     pill.className = 'zone-rule-pill';
     pill.dataset.zonePill = z.id;
-    pill.textContent = formatZoneRuleSummary(z);
+    pill.textContent = formatZoneRuleSummary(z, zp.displayIndex);
 
     const cnt = document.createElement('span');
     cnt.className = 'count-pill';
     cnt.textContent = `${zp.units?.length || 0} 窗`;
 
     titleWrap.append(zName, pill, cnt);
+    if (zp.displayMissing) {
+      const missPill = document.createElement('span');
+      missPill.className = 'zone-missing-pill';
+      missPill.textContent = '原屏离线';
+      missPill.title = '原显示器当前未连接，已暂时回退到当前屏';
+      titleWrap.appendChild(missPill);
+    }
     if (zp.overflowCount > 0) {
       const ovPill = document.createElement('span');
       ovPill.className = 'zone-overflow-pill';
@@ -1530,10 +1563,8 @@ function renderZones() {
       if (state.dragUnit && state.dragUnit.sourceZoneId !== z.id) {
         const draggedId = state.dragUnit.unitId;
         clearAllDragStates();
-        const ids = (zp.units || []).map((u) => u.id).filter((id) => id !== draggedId);
-        ids.push(draggedId);
         try {
-          const view = await callHub('ReorderZoneUnits', z.id, ids);
+          const view = await callHub('ReorderZoneUnits', z.id, draggedId, '', false);
           applyIncomingView(view);
         } catch (err) {
           showToast(err?.message || String(err), true);
@@ -1561,7 +1592,10 @@ function renderZones() {
           const res = await callHub('UpdateZoneRule', z.id, {
             name: z.name,
             anchor: z.anchor,
-            strategy: { ...z.strategy, type: 'grid', cols: fitCols, rows: fitRows }
+            strategy: {
+              type: 'grid',
+              grid: { cols: fitCols, rows: fitRows, gap: z.strategy?.grid?.gap ?? 0 }
+            }
           });
           if (res?.activeZoneKey && state.expandedZoneId === z.id) {
             state.expandedZoneId = res.activeZoneKey;
@@ -1577,7 +1611,7 @@ function renderZones() {
     }
 
     if (state.expandedZoneId === z.id) {
-      card.appendChild(buildZoneSettingsPanel(z, displays, zp.units?.length || 0));
+      card.appendChild(buildZoneSettingsPanel(z, displays, zp.units?.length || 0, zp.displayIndex));
     }
 
     if (!isCollapsed) {
@@ -1599,10 +1633,8 @@ function renderZones() {
         e.stopPropagation();
         const draggedId = state.dragUnit.unitId;
         clearAllDragStates();
-        const ids = (zp.units || []).map((u) => u.id).filter((id) => id !== draggedId);
-        ids.push(draggedId);
         try {
-          const view = await callHub('ReorderZoneUnits', z.id, ids);
+          const view = await callHub('ReorderZoneUnits', z.id, draggedId, '', false);
           applyIncomingView(view);
         } catch (err) {
           showToast(err?.message || String(err), true);
@@ -1617,7 +1649,7 @@ function renderZones() {
         list.appendChild(empty);
       } else {
         zp.units.forEach((u, idx) => {
-          list.appendChild(createZoneUnitItem(u, idx, z.id, zp.units));
+          list.appendChild(createZoneUnitItem(u, idx, z.id));
         });
       }
 
@@ -1674,7 +1706,7 @@ function renderZones() {
     noneList.appendChild(empty);
   } else {
     unassigned.forEach((u, idx) => {
-      noneList.appendChild(createZoneUnitItem(u, idx, 'none', unassigned));
+      noneList.appendChild(createZoneUnitItem(u, idx, 'none'));
     });
   }
   noneCard.appendChild(noneList);
@@ -1784,8 +1816,15 @@ function sanitizeFileName(name, fallback = 'profile') {
   return cleaned || fallback;
 }
 
+function isDrawerGroupCarrier(carrier) {
+  if (!carrier) return false;
+  const tabCount = Array.isArray(carrier.tabs) ? carrier.tabs.length : 0;
+  return tabCount !== 1 || state.drawerGroupIds.has(carrier.id);
+}
+
 function openDrawer(profileUid) {
   state.drawerProfileUid = profileUid;
+  state.drawerGroupIds.clear();
   state.showBatchBox = false;
   state.showCopyPanel = false;
   state.showIOPanel = false;
@@ -1795,6 +1834,7 @@ function openDrawer(profileUid) {
 
 function closeDrawer() {
   state.drawerProfileUid = null;
+  state.drawerGroupIds.clear();
   state.showBatchBox = false;
   state.showCopyPanel = false;
   state.showIOPanel = false;
@@ -1945,8 +1985,8 @@ function renderDrawer() {
 
   els.drawerBatchBox.classList.toggle('hidden', !state.showBatchBox);
   if (!Array.isArray(preset.carriers)) preset.carriers = [];
-  const singleCarriers = preset.carriers.filter((c) => (c.tabs?.length || 0) === 1);
-  const groupCarriers = preset.carriers.filter((c) => (c.tabs?.length || 0) !== 1);
+  const singleCarriers = preset.carriers.filter((c) => !isDrawerGroupCarrier(c));
+  const groupCarriers = preset.carriers.filter((c) => isDrawerGroupCarrier(c));
 
   if (state.showBatchBox) {
     populateDrawerTemplates(profile);
@@ -2039,11 +2079,12 @@ function renderDrawer() {
       toGrpBtn.textContent = '归入组';
       toGrpBtn.addEventListener('click', () => {
         preset.carriers = preset.carriers.filter((c) => c.id !== carrier.id);
-        let targetGrp = preset.carriers.find((c) => (c.tabs?.length || 0) !== 1);
+        let targetGrp = preset.carriers.find((c) => isDrawerGroupCarrier(c));
         if (!targetGrp) {
           targetGrp = { id: makeId('car'), name: '窗口组 1', selected: true, tabs: [] };
           preset.carriers.push(targetGrp);
         }
+        state.drawerGroupIds.add(targetGrp.id);
         targetGrp.tabs.push({ id: slot.id, name: slot.name, url: slot.url });
         saveDrawerWorkspaceNow(profile);
         renderDrawer();
@@ -2104,6 +2145,7 @@ function renderDrawer() {
       addPageBtn.className = 'btn btn-primary-soft btn-xs';
       addPageBtn.textContent = '+ 分页';
       addPageBtn.addEventListener('click', () => {
+        state.drawerGroupIds.add(grp.id);
         grp.tabs.push({ id: makeId('tab'), name: `分页 ${grp.tabs.length + 1}`, url: '' });
         saveDrawerWorkspaceNow(profile);
         renderDrawer();
@@ -2114,6 +2156,7 @@ function renderDrawer() {
       delGrpBtn.className = 'btn btn-icon btn-danger-hover';
       delGrpBtn.textContent = '×';
       delGrpBtn.addEventListener('click', () => {
+        state.drawerGroupIds.delete(grp.id);
         preset.carriers = preset.carriers.filter((c) => c.id !== grp.id);
         saveDrawerWorkspaceNow(profile);
         renderDrawer();
@@ -2485,7 +2528,7 @@ function bindEvents() {
       showToast('请先粘贴或读取配置文件内容', true);
       return;
     }
-    if (!window.confirm(`确定要用当前 JSON 覆盖导入到「${profile.alias}」吗？（保留备注名与 Hub 排版区归属）`)) {
+    if (!window.confirm(`确定要用当前 JSON 覆盖导入到「${profile.alias}」吗？（保留备注名，方案、网址及分区以 JSON 内容为准）`)) {
       return;
     }
     try {
@@ -2521,8 +2564,10 @@ function bindEvents() {
     if (!profile || !preset) return;
     if (!Array.isArray(preset.carriers)) preset.carriers = [];
     const idx = preset.carriers.length + 1;
+    const id = makeId('car');
+    state.drawerGroupIds.add(id);
     preset.carriers.push({
-      id: makeId('car'),
+      id,
       name: `窗口组 ${idx}`,
       selected: true,
       tabs: []
@@ -2592,7 +2637,7 @@ function bindEvents() {
     const mode = els.batchWriteMode.value;
     if (!Array.isArray(preset.carriers)) preset.carriers = [];
     if (targetVal === 'independent') {
-      const singles = preset.carriers.filter((c) => (c.tabs?.length || 0) === 1);
+      const singles = preset.carriers.filter((c) => !isDrawerGroupCarrier(c));
       if (mode === 'replace') {
         entries.forEach((e, idx) => {
           if (idx < singles.length) {
@@ -2609,6 +2654,7 @@ function bindEvents() {
     } else if (targetVal.startsWith('group:')) {
       const grp = preset.carriers.find((c) => c.id === targetVal.slice(6));
       if (!grp) return;
+      state.drawerGroupIds.add(grp.id);
       if (!Array.isArray(grp.tabs)) grp.tabs = [];
       if (mode === 'replace') {
         entries.forEach((e, idx) => {

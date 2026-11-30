@@ -1,13 +1,13 @@
 import {
   STORAGE_KEYS,
-  DEFAULT_WORK_AREA,
+  FREEFORM_HUB_MESSAGE,
   isValidBounds,
   normalizeRect,
   boundsMatch,
   extractBounds,
   findDisplayForBounds,
   computeAlignedPositions,
-  computeGridPositions,
+  planDefaultRule,
   normalizeZoneRule,
   normalizeUrl,
   isBlankNewTabUrl,
@@ -89,6 +89,7 @@ async function readNormalizedAnchorBounds(windowId) {
 export async function alignExistingWindows({
   anchorWindowId,
   anchorBoundsOverride = null,
+  defaultRule = null,
   windowIds = [],
   options = {},
   includeAnchorInLayout = true,
@@ -102,6 +103,8 @@ export async function alignExistingWindows({
     ...options
   };
 
+  const rule = defaultRule ? normalizeZoneRule(defaultRule) : null;
+  if (rule?.strategy.type === 'freeform') return { ok: false, error: FREEFORM_HUB_MESSAGE };
   if (!allowAllFallback && windowIds.length === 0) {
     return { ok: false, error: '没有已打开且勾选参与排版的窗口可对齐' };
   }
@@ -145,21 +148,30 @@ export async function alignExistingWindows({
     return { ok: false, error: '没有已打开且勾选参与排版的窗口可对齐' };
   }
 
-  const anchorBounds = useOverride
-    ? normalizeRect(anchorBoundsOverride)
-    : await readNormalizedAnchorBounds(resolvedAnchorId);
+  const keepExternalAnchor = rule?.anchor.type === 'followActive' && includeAnchorInLayout &&
+    !useOverride && windowIds.length > 0 && !windowIds.includes(resolvedAnchorId);
+  const activeWindow = liveWindows.find((win) => win.id === resolvedAnchorId);
+  let anchorBounds = null;
+  if (useOverride) {
+    anchorBounds = normalizeRect(anchorBoundsOverride);
+  } else if (!rule || rule.anchor.type === 'followActive') {
+    anchorBounds = keepExternalAnchor || !seen.has(resolvedAnchorId)
+      ? extractBounds(activeWindow)
+      : await readNormalizedAnchorBounds(resolvedAnchorId);
+  }
   const displays = await chrome.system.display.getInfo();
-  const workArea = findDisplayForBounds(anchorBounds, displays);
-  const rects = computeAlignedPositions({
-    anchorBounds,
-    count: orderedIds.length,
-    workArea,
-    gap: mergedOptions.gap,
-    winBorderComp: mergedOptions.winBorderComp,
-    wrapMode: mergedOptions.wrapMode
-  });
+  const rects = rule
+    ? planDefaultRule({
+        rule, displays, activeBounds: anchorBounds, count: orderedIds.length,
+        winBorderComp: mergedOptions.winBorderComp,
+        keepExternalAnchor
+      }).rects
+    : computeAlignedPositions({
+        anchorBounds, count: orderedIds.length, workArea: findDisplayForBounds(anchorBounds, displays),
+        gap: mergedOptions.gap, winBorderComp: mergedOptions.winBorderComp, wrapMode: mergedOptions.wrapMode
+      });
 
-  const skipFirst = !useOverride && orderedIds[0] === resolvedAnchorId;
+  const skipFirst = !useOverride && orderedIds[0] === resolvedAnchorId && boundsMatch(anchorBounds, rects[0], 0);
   for (let i = 0; i < orderedIds.length; i += 1) {
     if (skipFirst && i === 0) continue;
     try {
@@ -184,6 +196,7 @@ export async function alignExistingWindows({
   }
 
   for (let i = orderedIds.length - 1; i >= 0; i -= 1) {
+    if (i === 0 && keepExternalAnchor && activeWindow.state !== 'normal') continue;
     try {
       await chrome.windows.update(orderedIds[i], { focused: i === 0 });
     } catch {
@@ -428,6 +441,8 @@ export async function executeWorkspaceLayout({
   }
 
   const hasRectMap = Boolean(rectByCarrierId && typeof rectByCarrierId === 'object');
+  const defRule = normalizeZoneRule(preset.defaultRule);
+  if (!hasRectMap && defRule.strategy.type === 'freeform') return { ok: false, error: FREEFORM_HUB_MESSAGE };
   const hasScope = Array.isArray(scopedCarrierIds);
   const scopeSet = hasScope ? new Set(scopedCarrierIds) : null;
   const carriers = hasRectMap
@@ -497,31 +512,7 @@ export async function executeWorkspaceLayout({
     }
   }
 
-  const defRule = normalizeZoneRule(preset.defaultRule);
-  const isLockedMode =
-    hasRectMap ||
-    defRule.anchor.type === 'monitorArea' ||
-    (defRule.anchor.type === 'fixedRect' && isValidBounds(defRule.anchor.fixedRect));
-
-  let anchorBounds;
-  if (hasRectMap) {
-    const firstKey = Object.keys(rectByCarrierId).find((k) => isValidBounds(rectByCarrierId[k]));
-    anchorBounds = firstKey ? normalizeRect(rectByCarrierId[firstKey]) : { left: 0, top: 0, width: 640, height: 520 };
-  } else if (defRule.anchor.type === 'fixedRect' && isValidBounds(defRule.anchor.fixedRect)) {
-    anchorBounds = normalizeRect(defRule.anchor.fixedRect);
-  } else if (anchorWin) {
-    anchorBounds = await readNormalizedAnchorBounds(anchorWin.id);
-  } else {
-    const primary = displays.find((d) => d.isPrimary) || displays[0];
-    const wa = primary?.workArea || primary?.bounds || DEFAULT_WORK_AREA;
-    anchorBounds = {
-      left: wa.left - (mergedOptions.winBorderComp ? 7 : 0),
-      top: wa.top,
-      width: Math.min(640, wa.width),
-      height: Math.min(520, wa.height)
-    };
-  }
-
+  const isLockedMode = hasRectMap || defRule.anchor.type !== 'followActive';
   const anchorTabs = anchorWin?.tabs || [];
   const anchorWinInfo = anchorWin
     ? {
@@ -535,6 +526,7 @@ export async function executeWorkspaceLayout({
     participating,
     nonParticipating,
     anchorCarrier,
+    canReuseBlankAnchor,
     keepExternalAnchor,
     orderedCarriers
   } = resolveLayoutPlanSlots({
@@ -545,6 +537,13 @@ export async function executeWorkspaceLayout({
     reuseBlankAnchor: mergedOptions.reuseBlankAnchor,
     anchorMode: isLockedMode ? 'lockedBounds' : 'followActive'
   });
+
+  let activeBounds = null;
+  if (!isLockedMode && anchorWin) {
+    activeBounds = anchorCarrier || canReuseBlankAnchor
+      ? await readNormalizedAnchorBounds(anchorWin.id)
+      : extractBounds(anchorWin);
+  }
 
   const boundCarrierKeys = new Set();
   const occupiedWindowIds = new Set();
@@ -579,29 +578,9 @@ export async function executeWorkspaceLayout({
   });
 
   const slotOffset = keepExternalAnchor ? 1 : 0;
-  const workArea = findDisplayForBounds(anchorBounds, displays);
-  const computeDefaultRects = (cnt) => {
-    if (defRule.strategy.type === 'grid' && defRule.strategy.grid) {
-      const g = defRule.strategy.grid;
-      return computeGridPositions({
-        bounds: workArea,
-        cols: g.cols,
-        rows: g.rows,
-        count: cnt,
-        gap: g.gap,
-        winBorderComp: mergedOptions.winBorderComp
-      });
-    }
-    const t = defRule.strategy.tile || {};
-    return computeAlignedPositions({
-      anchorBounds,
-      count: cnt,
-      workArea,
-      gap: t.gap ?? mergedOptions.gap ?? 0,
-      winBorderComp: mergedOptions.winBorderComp,
-      wrapMode: t.wrapMode || mergedOptions.wrapMode || 'anchor'
-    });
-  };
+  const computeDefaultRects = (count) => planDefaultRule({
+    rule: defRule, activeBounds, displays, count, winBorderComp: mergedOptions.winBorderComp, keepExternalAnchor
+  }).rects;
   const rects = hasRectMap
     ? orderedCarriers.map((c) => {
         const raw = rectByCarrierId[c.key];
@@ -627,7 +606,7 @@ export async function executeWorkspaceLayout({
     const carrier = orderedCarriers[cIdx];
     await realizeCarrierSlots({
       carrier,
-      targetRect: rects[slotOffset + cIdx] || anchorBounds,
+      targetRect: rects[slotOffset + cIdx],
       isAnchorCarrier: carrier === anchorCarrier,
       anchorWinId: anchorWin?.id ?? null,
       hostAssignments,
@@ -694,7 +673,7 @@ export async function executeWorkspaceLayout({
           rectByWinId.set(c.targetWindowId, { ...normalizeRect(raw), overflowed: Boolean(raw.overflowed) });
         }
       }
-      finalRects = orderedWindowIds.map((id) => rectByWinId.get(id) || anchorBounds);
+      finalRects = orderedWindowIds.map((id) => rectByWinId.get(id));
     } else {
       finalRects =
         orderedWindowIds.length === rects.length
@@ -702,7 +681,7 @@ export async function executeWorkspaceLayout({
           : computeDefaultRects(orderedWindowIds.length);
     }
 
-    const skipFirstMove = !isLockedMode && Boolean(anchorWin && orderedWindowIds[0] === anchorWin.id);
+    const skipFirstMove = !isLockedMode && orderedWindowIds[0] === anchorWin?.id && boundsMatch(activeBounds, finalRects[0], 0);
     for (let i = 0; i < orderedWindowIds.length; i += 1) {
       if (skipFirstMove && i === 0) continue;
       await setWindowBounds(orderedWindowIds[i], finalRects[i]).catch(() => {});
@@ -721,6 +700,7 @@ export async function executeWorkspaceLayout({
   }
 
   for (let i = orderedWindowIds.length - 1; i >= 0; i -= 1) {
+    if (i === 0 && keepExternalAnchor && anchorWin.state !== 'normal') continue;
     await chrome.windows.update(orderedWindowIds[i], { focused: i === 0 }).catch(() => {});
   }
 

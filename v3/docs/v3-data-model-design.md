@@ -199,9 +199,9 @@ type HubProfileMeta struct {
 
 * `Rank` 采用 Base62 字典序字符串（字符集 `0-9A-Za-z`），替代整数 `ZoneOrder`。
 
-* **单点写入**：拖拽某窗口到相邻两项 `prevRank` 与 `nextRank` 之间时，仅计算 `midpoint(prevRank, nextRank)` 并更新**被拖动窗口所属的 1 个 Profile**，不再全区广播重写。
+* **单点写入**：拖放传入被拖窗口及其落点。常规移动在两个相邻排序键之间取中点，只更新被拖窗口。若落点切开了一组相同的 Rank，才重新分配该段并列窗口的排序键。
 
-* **确定性全序**：区内所有窗口严格按四元组 `(hasRankDesc, Rank, ProfileUID, CarrierID)` 排序，彻底消除 `100000+` 魔法数字与并发合区冲突。
+* **确定性全序**：有 Rank 的窗口直接使用该键。未设置 Rank 的窗口根据 Profile UID 和方案中的声明位置投影为确定的排序键，无需写入配置。区内按有效排序键、Profile UID 和载体 ID 依次比较。
 
 ## 五、鸭子类型实时聚散与排版区记忆机制
 

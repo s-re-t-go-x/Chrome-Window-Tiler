@@ -264,6 +264,7 @@ chrome.commands.onCommand.addListener(async (command) => {
       await alignExistingWindows({
         anchorWindowId,
         anchorBoundsOverride: alignParams?.anchorBoundsOverride ?? null,
+        defaultRule: preset?.defaultRule,
         windowIds,
         options,
         includeAnchorInLayout,
