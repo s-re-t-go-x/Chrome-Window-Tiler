@@ -1,0 +1,155 @@
+name: Release
+
+on:
+  # 如需开启推送 v* 标签自动发版，取消下面三行注释即可：
+  # push:
+  #   tags:
+  #     - 'v*'
+  workflow_dispatch:
+    inputs:
+      version:
+        description: '版本号（不含 v 前缀，如 1.0.0；留空则读取 extension/manifest.json）'
+        required: false
+        type: string
+      publish_release:
+        description: '是否同时创建/更新 GitHub Release（仅生成构建产物可取消勾选）'
+        required: false
+        default: true
+        type: boolean
+
+permissions:
+  contents: write
+
+jobs:
+  build-and-release:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+
+      - name: Set up Node.js
+        uses: actions/setup-node@v7
+        with:
+          node-version: '22'
+
+      - name: Set up Go
+        uses: actions/setup-go@v7
+        with:
+          go-version-file: hub/go.mod
+          cache-dependency-path: hub/go.sum
+
+      - name: Resolve and validate version
+        id: meta
+        shell: bash
+        env:
+          INPUT_VERSION: ${{ inputs.version }}
+          INPUT_PUBLISH: ${{ inputs.publish_release }}
+        run: |
+          set -euo pipefail
+          MANIFEST_VERSION="$(node -p "JSON.parse(require('fs').readFileSync('extension/manifest.json','utf8')).version")"
+
+          if [[ "$GITHUB_REF_TYPE" == "tag" ]]; then
+            VERSION="${GITHUB_REF_NAME#v}"
+            if [[ "$VERSION" != "$MANIFEST_VERSION" && "$VERSION" != "${MANIFEST_VERSION}-"* ]]; then
+              echo "::error::Tag version (${VERSION}) does not match extension/manifest.json version (${MANIFEST_VERSION})."
+              exit 1
+            fi
+          else
+            RAW_INPUT="${INPUT_VERSION//[[:space:]]/}"
+            RAW_INPUT="${RAW_INPUT#[vV]}"
+            VERSION="${RAW_INPUT:-$MANIFEST_VERSION}"
+          fi
+
+          if [[ ! "$VERSION" =~ ^[0-9A-Za-z._-]+$ ]]; then
+            echo "::error::Invalid version string: ${VERSION}"
+            exit 1
+          fi
+
+          TAG_NAME="v${VERSION}"
+          if [[ "$VERSION" == *-* ]]; then
+            IS_PRERELEASE="true"
+          else
+            IS_PRERELEASE="false"
+          fi
+
+          if [[ "$GITHUB_REF_TYPE" == "tag" || "$INPUT_PUBLISH" == "true" ]]; then
+            SHOULD_PUBLISH="true"
+          else
+            SHOULD_PUBLISH="false"
+          fi
+
+          {
+            echo "version=${VERSION}"
+            echo "tag=${TAG_NAME}"
+            echo "prerelease=${IS_PRERELEASE}"
+            echo "publish=${SHOULD_PUBLISH}"
+          } >> "$GITHUB_OUTPUT"
+
+          echo "Resolved version=${VERSION}, tag=${TAG_NAME}, prerelease=${IS_PRERELEASE}, publish=${SHOULD_PUBLISH}"
+
+      - name: Verify shared url-batch.js sync
+        run: cmp -s extension/core/url-batch.js hub/frontend/url-batch.js
+
+      - name: Run extension Node tests
+        run: npm test
+
+      - name: Run Hub Go vet & race tests
+        working-directory: hub
+        run: |
+          go vet ./...
+          go test -race -count=1 ./...
+
+      - name: Build release artifacts
+        run: |
+          rm -rf dist
+          node build.mjs --skip-tests --target=all --version="${{ steps.meta.outputs.version }}"
+          ls -lh dist/
+          cat dist/SHA256SUMS.txt
+
+      - name: Upload workflow artifacts
+        uses: actions/upload-artifact@v7
+        with:
+          name: chrome-window-tiler-${{ steps.meta.outputs.version }}
+          path: dist/*
+          if-no-files-found: error
+
+      - name: Publish GitHub Release
+        if: steps.meta.outputs.publish == 'true'
+        shell: bash
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          VERSION: ${{ steps.meta.outputs.version }}
+          TAG_NAME: ${{ steps.meta.outputs.tag }}
+          IS_PRERELEASE: ${{ steps.meta.outputs.prerelease }}
+        run: |
+          set -euo pipefail
+          NOTES_FILE="${RUNNER_TEMP}/release-notes.md"
+          node -e '
+            const fs = require("fs");
+            const v = process.env.VERSION;
+            const notes = [
+              `### 下载说明（v${v}）`,
+              ``,
+              `| 产物 | 适用平台 | 说明 |`,
+              `| :--- | :--- | :--- |`,
+              `| \`chrome-window-tiler-ext-${v}.zip\` | 全平台（Chrome / Edge 等 Chromium 浏览器） | 必装核心：解压后在 \`chrome://extensions\` 开启开发者模式并加载解压文件夹 |`,
+              `| \`tiler-hub-${v}-windows-amd64.exe\` | Windows (x64 / amd64) | 可选桌面总控台：双击直接运行（需 WebView2，Win11 自带） |`,
+              `| \`tiler-hub-${v}-macos-arm64.zip\` | macOS (Apple Silicon / arm64) | 可选桌面总控台：解压得到 \`TilerHub.app\`（首次运行如被拦截可执行 \`xattr -dr com.apple.quarantine TilerHub.app\`） |`,
+              `| \`tiler-hub-${v}-linux-amd64.tar.gz\` | Linux (x64 / amd64) | 可选桌面总控台：解压后运行 \`./tiler-hub\`（需系统安装 GTK 3 与 \`libwebkit2gtk-4.1-0\`） |`,
+              `| \`SHA256SUMS.txt\` | 校验文件 | 各产物 SHA-256 校验值 |`,
+              ``,
+              `> **macOS / Linux 提示**：桌面总控台（Hub）与扩展选项中的 **「Windows 无缝边框补偿」** 仅用于补偿 Windows 10/11 约 7px 的透明窗口阴影，在 macOS / Linux 下建议关闭。`,
+              ``
+            ].join("\n");
+            fs.writeFileSync(process.argv[1], notes, "utf8");
+          ' "$NOTES_FILE"
+
+          if gh release view "$TAG_NAME" >/dev/null 2>&1; then
+            gh release upload "$TAG_NAME" dist/* --clobber
+          else
+            ARGS=(release create "$TAG_NAME" dist/* --target "$GITHUB_SHA" --title "Chrome Window Tiler v${VERSION}" --notes-file "$NOTES_FILE" --generate-notes)
+            if [[ "$IS_PRERELEASE" == "true" ]]; then
+              ARGS+=(--prerelease)
+            fi
+            gh "${ARGS[@]}"
+          fi

@@ -1,0 +1,59 @@
+name: CI
+
+on:
+  # 如需开启推送/PR 自动检查，取消下面六行注释即可：
+  # push:
+  #   branches:
+  #     - main
+  # pull_request:
+  #   branches:
+  #     - main
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  test-and-build:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+
+      - name: Set up Node.js
+        uses: actions/setup-node@v7
+        with:
+          node-version: '22'
+
+      - name: Set up Go
+        uses: actions/setup-go@v7
+        with:
+          go-version-file: hub/go.mod
+          cache-dependency-path: hub/go.sum
+
+      - name: Verify shared url-batch.js sync
+        run: cmp -s extension/core/url-batch.js hub/frontend/url-batch.js
+
+      - name: Run extension Node tests
+        run: npm test
+
+      - name: Run Hub Go vet & race tests
+        working-directory: hub
+        run: |
+          go vet ./...
+          go test -race -count=1 ./...
+
+      - name: Build extension & cross-platform Hub
+        run: node build.mjs --skip-tests --target=all
+
+      - name: Upload build artifacts
+        uses: actions/upload-artifact@v7
+        with:
+          name: chrome-window-tiler-build
+          path: dist/*
+          retention-days: 14
+          if-no-files-found: error

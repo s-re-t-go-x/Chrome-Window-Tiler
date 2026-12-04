@@ -14,7 +14,7 @@
    - 薄桥接层（`bridge/hub-bridge.js`、`bridge/hub-bridge-core.js`）仅在开启总控连接时通过本机 WebSocket 接入 Hub，负责状态同步与命令转发。
 
 2. **Go 桌面总控台（`hub/`）—— 无状态可选联动层**
-   - 基于 Go + MyGo (WebView2) 构建的单文件桌面程序（`hub/tiler-hub.exe`）。
+   - 基于纯 Go + [MyGo](https://github.com/egoist/mygo)（无 CGO，分别调用 Windows WebView2 / macOS WKWebView / Linux GTK 3 + WebKitGTK 4.1）构建的跨平台单文件桌面程序（编译产出位于 `dist/`，支持 Windows `amd64`、macOS `arm64` `.app`、Linux `amd64`）。
    - **零 Profile / 零排版区磁盘缓存**：[`hub/internal/store/store.go`](../hub/internal/store/store.go) 仅持久化 2 项全局桌面开关（`WinBorderComp`、`MinimizeUnselected`），[`hub/internal/store/tokens.go`](../hub/internal/store/tokens.go) 仅以 `0600` 权限持久化已批准 Profile 的随机配对 Token（`hub-paired-tokens.json`，零 URL）。所有在线 Profile、排版区归属与预览坐标均基于各扩展实时上报的内存快照动态投影；关闭浏览器即下线清理。
 
 ---
@@ -23,6 +23,9 @@
 
 ```text
 chrome-window-tiler/
+├── .github/workflows/               # GitHub Actions 自动化 CI 与 Release 工作流
+│   ├── ci.yml                       # 手动触发测试与全平台构建校验（push/PR 自动触发已预留注释）
+│   └── release.yml                  # 手动触发跨平台打包与 GitHub Release 发布（tag 自动触发已预留注释）
 ├── extension/                       # Chrome MV3 扩展（必装核心）
 │   ├── manifest.json
 │   ├── background/
@@ -52,7 +55,7 @@ chrome-window-tiler/
 │   ├── assets/app-icon.png          # 统一矢量重绘的高清桌面端应用图标（256×256）
 │   ├── rsrc_windows_*.syso          # Windows 资源对象（多尺寸图标 / PerMonitorV2 清单 / 版本信息）
 │   ├── tools/genicons/              # 纯标准库图标与 .syso 资源生成器（go generate）
-│   ├── frontend/                    # 嵌入式 WebView2 前端（index.html / url-batch.js / app.js / app.css）
+│   ├── frontend/                    # 嵌入式原生 WebView 前端（index.html / url-batch.js / app.js / app.css）
 │   └── internal/
 │       ├── model/                   # v3 数据模型、Rank 分数索引、规范化与诊断结构体
 │       ├── coordinator/             # 鸭子类型分桶、StrategySpec 布局计算、infer 桌面反推、相似区合并建议
@@ -65,7 +68,9 @@ chrome-window-tiler/
 │   └── workspace-regressions.test.mjs
 ├── docs/                            # 文档目录
 │   ├── user-guide.md                # 非技术用户详细使用指南
-│   └── architecture.md              # 本文档
+│   ├── architecture.md              # 本文档
+│   └── security_audit_report.md     # 安全审核报告
+├── build.mjs                        # 跨平台编译、扩展/应用打包与 SHA-256 校验生成脚本
 ├── package.json
 └── README.md
 ```
@@ -188,20 +193,53 @@ go test -count=1 ./...
 在项目根目录执行：
 
 ```powershell
-node build.mjs
-# 或使用 npm 脚本：npm run build（跳过测试快速打包：npm run build:fast）
+# 仅构建当前宿主机平台 Hub + 扩展压缩包（自动读取 extension/manifest.json 版本号）
+npm run build
+
+# 一次性交叉编译 Windows (amd64) / macOS (arm64) / Linux (amd64) 全平台 Hub + 扩展压缩包
+npm run build:all
+
+# 跳过测试快速打包，或显式指定目标与版本号
+node build.mjs --skip-tests --target=windows-amd64,darwin-arm64,linux-amd64 --version=1.0.0
 ```
 
-脚本会自动同步共享模块、检查/生成图标资源、运行 Node 与 Go 全量测试，并在根目录 `dist/` 下产出：
-- `dist/tiler-hub.exe`（Windows 单文件桌面端，内嵌图标与高分屏清单）
-- `dist/chrome-window-tiler-extension.zip`（Chrome 扩展完整打包）
+脚本会自动同步共享模块、检查/生成图标资源、运行 Node 与 Go 全量测试，并在根目录 `dist/` 下产出带版本号的发布包与校验文件（以 `1.0.0` 为例）：
+- `dist/chrome-window-tiler-ext-1.0.0.zip`（Chrome 扩展完整打包）
+- `dist/tiler-hub-1.0.0-windows-amd64.exe`（Windows 单文件桌面端，内嵌图标与高分屏清单）
+- `dist/tiler-hub-1.0.0-macos-arm64.zip`（macOS Apple Silicon `TilerHub.app` 应用包，保留可执行权限与 `Info.plist`）
+- `dist/tiler-hub-1.0.0-linux-amd64.tar.gz`（Linux `amd64` 可执行程序包，保留 `0755` 权限）
+- `dist/SHA256SUMS.txt`（全部产物的 SHA-256 校验清单）
 
-如需手动单独编译 Hub：
+如需手动单独编译某一平台的 Hub（`hub/` 无需 CGO，可直接在任意宿主机交叉编译）：
 
 ```powershell
 cd hub
 # 可选：修改图标后重新生成扩展 PNG、assets/app-icon.png 与 Windows .syso 资源
 go generate .
+
 $env:CGO_ENABLED = '0'
-go build -trimpath -ldflags "-H windowsgui -s -w" -o ..\dist\tiler-hub.exe .
+
+# Windows (amd64)
+$env:GOOS = 'windows'; $env:GOARCH = 'amd64'
+go build -trimpath -ldflags "-H windowsgui -s -w" -o ..\dist\tiler-hub-windows-amd64.exe .
+
+# macOS (arm64)
+$env:GOOS = 'darwin'; $env:GOARCH = 'arm64'
+go build -trimpath -ldflags "-s -w" -o ..\dist\tiler-hub-darwin-arm64 .
+
+# Linux (amd64)
+$env:GOOS = 'linux'; $env:GOARCH = 'amd64'
+go build -trimpath -ldflags "-s -w" -o ..\dist\tiler-hub-linux-amd64 .
 ```
+
+### 4. GitHub Actions 自动化构建与发布
+
+仓库在 `.github/workflows/` 下内置两条工作流：
+
+1. **[`ci.yml`](../.github/workflows/ci.yml)（持续集成校验）**：当前设置为在 GitHub Actions 页面手动触发（`workflow_dispatch`），用于日常验证而不创建正式 Release（如需开启推送/PR 到 `main` 分支自动检查，取消 `ci.yml` 中 `on.push` 与 `on.pull_request` 注释即可）：
+   - 校验 `extension/core/url-batch.js` 与 `hub/frontend/url-batch.js` 字节一致；
+   - 运行 `npm test`、`go vet ./...` 与 `go test -race -count=1 ./...`；
+   - 执行 `node build.mjs --skip-tests --target=all` 验证全平台打包并将产物上传为 Workflow Artifact（保留 14 天）。
+2. **[`release.yml`](../.github/workflows/release.yml)（发版工作流）**：
+   - **手动触发（`workflow_dispatch`）**：在 GitHub Actions 页面手动触发工作流，自动读取 `extension/manifest.json` 中的 `version`（也可手动覆写版本号），执行全量测试与跨平台打包，上传 Workflow Artifact，并默认通过 `gh` 基于当前提交创建/更新 GitHub Release、上传全部带版本号的扩展/Hub 压缩包与 `SHA256SUMS.txt`（若仅需生成构建产物可取消勾选 `publish_release`；版本号含 `-` 如 `1.0.0-rc.1` 时会自动标记为 Pre-release）。
+   - **Tag 自动发布（已预留，默认注释关闭）**：如需开启推送 `v*` 标签自动发布，取消 `release.yml` 中 `on.push.tags` 段落的注释即可；推送 `v<版本号>` 标签时会校验其与 `extension/manifest.json` 一致后自动发布。
