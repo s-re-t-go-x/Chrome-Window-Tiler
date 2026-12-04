@@ -3,6 +3,7 @@
   "name": "窗口分组对齐排版器",
   "version": "1.0.0",
   "description": "快速分类独立窗口与非独立窗口组，并以基准窗口为锚点一键接龙对齐排版",
+  "key": "MIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEAoJ4wCUFt1xOZCl/0QtMN6DaBJk66KYFQwRBhgzYwi7VCoEaGEYFn6wxnOe8l71ar8Iol4VFhWtPxmKEJ8ytc9BiXN+Op6OgxVOMYsaIEpKjUT+gk2Fu7mOfEvsIM5VY3158tPj9cNU/NNmJGV0yCLQMet1RM/O7KBpY5QuBIV3hQLssPcanYNkB3PZ5mdWmnu8tE8spDJer+9y0hA/94m9JiZzvKveiWEuFPw7yOdkcYyDtLl2nm9RJHQXP9ZqmL8GL4egCqUvADw/N+8FG5MlfcH9mh/aihLO1GLYMvsVBYfQahdCARxwT+Bi7IZHeGsukJxkOMvm1/whFqTTUllQIDAQAB",
   "permissions": [
     "tabs",
     "system.display",
@@ -14,7 +15,7 @@
   ],
   "action": {
     "default_title": "打开窗口分组对齐排版器",
-    "default_popup": "popup.html",
+    "default_popup": "ui/popup.html",
     "default_icon": {
       "16": "icons/icon16.png",
       "48": "icons/icon48.png",
@@ -27,7 +28,7 @@
     "128": "icons/icon128.png"
   },
   "background": {
-    "service_worker": "background.js",
+    "service_worker": "background/background.js",
     "type": "module"
   },
   "commands": {

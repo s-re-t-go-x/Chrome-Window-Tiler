@@ -2,6 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import {
   STORAGE_KEYS,
+  planDefaultRule,
   executeWorkspaceLayout,
   alignExistingWindows,
   alignBoundCarriersByKey,
@@ -10,7 +11,7 @@ import {
   mergeAllWindows,
   navigateBoundSlot,
   runSerializedWindowOp
-} from '../extension/layout-engine.js';
+} from '../extension/core/layout-engine.js';
 
 function createChromeMock({ windows = [], displays = null, storage = {} } = {}) {
   let nextWinId = 1000;
@@ -264,13 +265,11 @@ test('executeWorkspaceLayout creates missing slots, reuses bound tabs, updates d
   const preset = {
     id: 'p1',
     name: '测试方案',
-    anchorMode: 'followActive',
-    lockedAnchorBounds: null,
-    independentSlots: [
-      { id: 's1', name: 'A', url: 'https://new.example.com', selected: true },
-      { id: 's2', name: 'B', url: 'https://b.example.com', selected: true }
-    ],
-    groups: []
+    defaultRule: { name: '', anchor: { type: 'followActive' }, strategy: { type: 'tile', tile: { gap: 0, wrapMode: 'anchor' } } },
+    carriers: [
+      { id: 's1', name: 'A', selected: true, tabs: [{ id: 's1', name: 'A', url: 'https://new.example.com' }] },
+      { id: 's2', name: 'B', selected: true, tabs: [{ id: 's2', name: 'B', url: 'https://b.example.com' }] }
+    ]
   };
 
   const res = await executeWorkspaceLayout({
@@ -326,22 +325,11 @@ test('executeWorkspaceLayout preserves pinned state when detaching or moving pin
   const preset = {
     id: 'p1',
     name: '固定页保留',
-    anchorMode: 'followActive',
-    lockedAnchorBounds: null,
-    independentSlots: [
-      { id: 's-anchor', name: '基准锚点', url: 'https://anchor.com', selected: true },
-      { id: 's-detach', name: '独立固定', url: 'https://pinned-detach.com', selected: true }
-    ],
-    groups: [
-      {
-        id: 'g1',
-        name: '工作组',
-        selected: true,
-        slots: [
-          { id: 'gs1', name: '组宿主', url: 'https://group-host.com' },
-          { id: 'gs2', name: '移入固定', url: 'https://pinned-move.com' }
-        ]
-      }
+    defaultRule: { name: '', anchor: { type: 'followActive' }, strategy: { type: 'tile', tile: { gap: 0, wrapMode: 'anchor' } } },
+    carriers: [
+      { id: 's-anchor', name: '基准锚点', selected: true, tabs: [{ id: 's-anchor', name: '基准锚点', url: 'https://anchor.com' }] },
+      { id: 's-detach', name: '独立固定', selected: true, tabs: [{ id: 's-detach', name: '独立固定', url: 'https://pinned-detach.com' }] },
+      { id: 'g1', name: '工作组', selected: true, tabs: [{ id: 'gs1', name: '组宿主', url: 'https://group-host.com' }, { id: 'gs2', name: '移入固定', url: 'https://pinned-move.com' }] }
     ]
   };
 
@@ -385,16 +373,10 @@ test('executeWorkspaceLayout appends unbound non-participating groups into unocc
   const preset = {
     id: 'p1',
     name: '锁定与未勾选组',
-    anchorMode: 'lockedBounds',
-    lockedAnchorBounds: { left: 0, top: 0, width: 500, height: 400 },
-    independentSlots: [{ id: 's1', name: '独立1', url: 'https://tile1.com', selected: true }],
-    groups: [
-      {
-        id: 'g1',
-        name: '未选组',
-        selected: false,
-        slots: [{ id: 'gs1', name: '附着页', url: 'https://attached.com' }]
-      }
+    defaultRule: { name: '', anchor: { type: 'fixedRect', fixedRect: { left: 0, top: 0, width: 500, height: 400 } }, strategy: { type: 'tile', tile: { gap: 0, wrapMode: 'anchor' } } },
+    carriers: [
+      { id: 'g1', name: '未选组', selected: false, tabs: [{ id: 'gs1', name: '附着页', url: 'https://attached.com' }, { id: 'gs1b', name: '附着页2', url: 'https://attached2.com' }] },
+      { id: 's1', name: '独立1', selected: true, tabs: [{ id: 's1', name: '独立1', url: 'https://tile1.com' }] }
     ]
   };
 
@@ -410,7 +392,7 @@ test('executeWorkspaceLayout appends unbound non-participating groups into unocc
   assert.equal(res.openedUnselectedCount, 1);
 
   const hostWin = winList.find((w) => w.id === 10);
-  assert.equal(hostWin.tabs.length, 2);
+  assert.equal(hostWin.tabs.length, 3);
   assert.equal(hostWin.tabs[0].url, 'https://existing-home.com');
   assert.equal(hostWin.tabs[1].url, 'https://attached.com');
   assert.equal(hostWin.left, 900);
@@ -433,10 +415,8 @@ test('executeWorkspaceLayout minimizes non-participating windows when minimizeUn
   const preset = {
     id: 'p1',
     name: '最小化其余窗',
-    anchorMode: 'lockedBounds',
-    lockedAnchorBounds: { left: 0, top: 0, width: 500, height: 400 },
-    independentSlots: [{ id: 's1', name: 'A', url: 'https://a.com', selected: true }],
-    groups: []
+    defaultRule: { name: '', anchor: { type: 'fixedRect', fixedRect: { left: 0, top: 0, width: 500, height: 400 } }, strategy: { type: 'tile', tile: { gap: 0, wrapMode: 'anchor' } } },
+    carriers: [{ id: 's1', name: 'A', selected: true, tabs: [{ id: 's1', name: 'A', url: 'https://a.com' }] }]
   };
 
   const res = await executeWorkspaceLayout({
@@ -520,7 +500,7 @@ test('navigateBoundSlot updates tab URL and persists updated binding', async () 
   assert.equal(store.get(STORAGE_KEYS.BINDINGS).s1.lastAppliedUrl, 'https://example.com/updated');
 });
 
-test('executeWorkspaceLayout, alignBoundCarriersByKey, and focusCarriers work with rectByCarrierKey across zones', async () => {
+test('executeWorkspaceLayout, alignBoundCarriersByKey, and focusCarriers work with rectByCarrierId across zones', async () => {
   const { chromeMock, winList } = createChromeMock({
     windows: [
       { id: 10, left: 20, top: 20, width: 400, height: 300, tabs: [{ id: 101, url: 'https://a.com' }] },
@@ -532,14 +512,12 @@ test('executeWorkspaceLayout, alignBoundCarriersByKey, and focusCarriers work wi
   const preset = {
     id: 'p1',
     name: '多区协调',
-    anchorMode: 'followActive',
-    lockedAnchorBounds: null,
-    independentSlots: [
-      { id: 's1', name: '区1窗', url: 'https://a.com', selected: true },
-      { id: 's2', name: '区2窗', url: 'https://b.com', selected: true },
-      { id: 's3', name: '未分区', url: 'https://unassigned.com', selected: true }
-    ],
-    groups: []
+    defaultRule: { name: '', anchor: { type: 'followActive' }, strategy: { type: 'tile', tile: { gap: 0, wrapMode: 'anchor' } } },
+    carriers: [
+      { id: 's1', name: '区1窗', selected: true, tabs: [{ id: 's1', name: '区1窗', url: 'https://a.com' }] },
+      { id: 's2', name: '区2窗', selected: true, tabs: [{ id: 's2', name: '区2窗', url: 'https://b.com' }] },
+      { id: 's3', name: '未分区', selected: true, tabs: [{ id: 's3', name: '未分区', url: 'https://unassigned.com' }] }
+    ]
   };
 
   const execRes = await executeWorkspaceLayout({
@@ -550,9 +528,9 @@ test('executeWorkspaceLayout, alignBoundCarriersByKey, and focusCarriers work wi
     },
     anchorWindowId: 10,
     options: { winBorderComp: true, minimizeUnselected: true },
-    rectByCarrierKey: {
-      'ind-s1': { left: -7, top: 0, width: 654, height: 527 },
-      'ind-s2': { left: 1000, top: 100, width: 600, height: 500 }
+    rectByCarrierId: {
+      's1': { left: -7, top: 0, width: 654, height: 527 },
+      's2': { left: 1000, top: 100, width: 600, height: 500 }
     }
   });
 
@@ -568,9 +546,9 @@ test('executeWorkspaceLayout, alignBoundCarriersByKey, and focusCarriers work wi
     preset,
     bindings: execRes.bindings,
     options: { minimizeUnselected: false },
-    rectByCarrierKey: {
-      'ind-s1': { left: 10, top: 10, width: 500, height: 400 },
-      'ind-s2': { left: 520, top: 10, width: 500, height: 400 }
+    rectByCarrierId: {
+      's1': { left: 10, top: 10, width: 500, height: 400 },
+      's2': { left: 520, top: 10, width: 500, height: 400 }
     }
   });
   assert.equal(alignRes.ok, true);
@@ -581,7 +559,7 @@ test('executeWorkspaceLayout, alignBoundCarriersByKey, and focusCarriers work wi
   const focusRes = await focusCarriers({
     preset,
     bindings: execRes.bindings,
-    carrierKeys: ['ind-s2', 'ind-s1']
+    carrierIds: ['s2', 's1']
   });
   assert.equal(focusRes.ok, true);
   assert.equal(focusRes.focusedCount, 2);
@@ -608,14 +586,14 @@ test('captureCurrentWindowsIntoWorkspace captures 1-tab and multi-tab windows an
   globalThis.chrome = chromeMock;
 
   const initialWs = {
-    version: 2,
+    version: 3,
     activePresetId: 'p1',
     presets: [
       {
         id: 'p1',
         name: '默认方案',
-        independentSlots: [{ id: 'old-slot', name: '旧', url: 'https://old.com', selected: true }],
-        groups: []
+        defaultRule: { name: '', anchor: { type: 'followActive' }, strategy: { type: 'tile', tile: { gap: 0, wrapMode: 'anchor' } } },
+        carriers: [{ id: 'old-car', name: '旧', selected: true, tabs: [{ id: 'old-slot', name: '旧', url: 'https://old.com' }] }]
       }
     ],
     urlTemplates: [],
@@ -631,11 +609,11 @@ test('captureCurrentWindowsIntoWorkspace captures 1-tab and multi-tab windows an
   assert.equal(captured.independentCount, 1);
   assert.equal(captured.groupCount, 1);
   assert.equal(captured.bindings['old-slot'], undefined);
-  assert.equal(captured.workspace.presets[0].independentSlots[0].url, 'https://a.com');
-  assert.equal(captured.workspace.presets[0].groups[0].slots.length, 2);
+  assert.equal(captured.workspace.presets[0].carriers[0].tabs[0].url, 'https://a.com');
+  assert.equal(captured.workspace.presets[0].carriers[1].tabs.length, 2);
 });
 
-test('executeWorkspaceLayout with scopedCarrierKeys only arranges the target zone and leaves other zones untouched', async () => {
+test('executeWorkspaceLayout with scopedCarrierIds only arranges the target zone and leaves other zones untouched', async () => {
   const { chromeMock, winList } = createChromeMock({
     windows: [
       { id: 10, left: 0, top: 0, width: 400, height: 300, tabs: [{ id: 101, url: 'https://zone1.com' }] },
@@ -647,14 +625,12 @@ test('executeWorkspaceLayout with scopedCarrierKeys only arranges the target zon
   const preset = {
     id: 'p1',
     name: '多区隔离',
-    anchorMode: 'followActive',
-    lockedAnchorBounds: null,
-    independentSlots: [
-      { id: 's1', name: '区1', url: 'https://zone1.com', selected: true },
-      { id: 's2', name: '区2', url: 'https://zone2.com', selected: true },
-      { id: 's3', name: '区2未开', url: 'https://zone2-new.com', selected: true }
-    ],
-    groups: []
+    defaultRule: { name: '', anchor: { type: 'followActive' }, strategy: { type: 'tile', tile: { gap: 0, wrapMode: 'anchor' } } },
+    carriers: [
+      { id: 's1', name: '区1', selected: true, tabs: [{ id: 's1', name: '区1', url: 'https://zone1.com' }] },
+      { id: 's2', name: '区2', selected: true, tabs: [{ id: 's2', name: '区2', url: 'https://zone2.com' }] },
+      { id: 's3', name: '区2未开', selected: true, tabs: [{ id: 's3', name: '区2未开', url: 'https://zone2-new.com' }] }
+    ]
   };
 
   const res = await executeWorkspaceLayout({
@@ -665,10 +641,10 @@ test('executeWorkspaceLayout with scopedCarrierKeys only arranges the target zon
     },
     anchorWindowId: 10,
     options: { winBorderComp: false, minimizeUnselected: true },
-    rectByCarrierKey: {
-      'ind-s1': { left: 100, top: 50, width: 640, height: 480 }
+    rectByCarrierId: {
+      's1': { left: 100, top: 50, width: 640, height: 480 }
     },
-    scopedCarrierKeys: ['ind-s1']
+    scopedCarrierIds: ['s1']
   });
 
   assert.equal(res.ok, true);
@@ -703,4 +679,123 @@ test('runSerializedWindowOp executes overlapping tasks strictly sequentially', a
   assert.equal(r1, 1);
   assert.equal(r2, 2);
   assert.deepEqual(trace, ['start-1', 'end-1', 'start-2', 'end-2']);
+});
+
+test('standalone default rule preview and execution agree on geometry', async (t) => {
+  const displays = [
+    { name: 'Primary', isPrimary: true, workArea: { left: 0, top: 0, width: 1920, height: 1040 } },
+    { name: 'Side', bounds: { left: -1600, top: 30, width: 1600, height: 1000 },
+      workArea: { left: -1600, top: 30, width: 1600, height: 960 } }
+  ];
+  const fixed = { type: 'fixedRect', fixedRect: { left: 120, top: 60, width: 814, height: 407 } };
+  const rightHalf = { type: 'monitorArea', monitorArea: {
+    display: { label: 'Side', width: 1600, height: 1000, fallbackIndex: 0 }, areaPreset: 'rightHalf'
+  } };
+  const grid = { type: 'grid', grid: { cols: 2, rows: 1 } };
+  const cases = [
+    ['fixed grid', fixed, grid, [[120, 60, 414, 407], [520, 60, 414, 407]]],
+    ['secondary right-half grid', rightHalf, grid, [[-807, 30, 414, 967], [-407, 30, 414, 967]]],
+    ['fixed stack', fixed, { type: 'stack' }, [[120, 60, 814, 407], [120, 60, 814, 407]]],
+    ['fixed cascade', fixed, { type: 'cascade', cascade: { offsetX: 36, offsetY: 18 } },
+      [[120, 60, 814, 407], [156, 78, 814, 407]]],
+    ['secondary tile with row limit', rightHalf, { type: 'tile', tile: { width: 310, height: 200, maxPerRow: 1, gap: 8 } },
+      [[-807, 30, 310, 200], [-807, 231, 310, 200]]]
+  ];
+  const geometry = (r) => [r.left, r.top, r.width, r.height];
+  for (const [name, anchor, strategy, expected] of cases) {
+    await t.test(name, async () => {
+      const { chromeMock, winList } = createChromeMock({ displays });
+      globalThis.chrome = chromeMock;
+      const rule = { anchor, strategy };
+      const preview = planDefaultRule({ rule, displays, count: 2 });
+      assert.deepEqual(preview.rects.map(geometry), expected);
+      const carriers = ['a', 'b'].map((id) => ({ id, selected: true, tabs: [{ id, url: `https://${id}.example/` }] }));
+      const result = await executeWorkspaceLayout({ preset: { carriers, defaultRule: rule } });
+      assert.equal(result.ok, true);
+      assert.deepEqual(winList.map(geometry), expected);
+
+      for (const win of winList) win.left = 999;
+      const aligned = await alignExistingWindows({ windowIds: winList.map((w) => w.id), defaultRule: rule, includeAnchorInLayout: false });
+      assert.equal(aligned.ok, true);
+      assert.deepEqual(winList.map(geometry), expected);
+    });
+  }
+});
+
+test('standalone freeform reports that Hub is required before mutating windows', async () => {
+  const { chromeMock, winList, store } = createChromeMock();
+  globalThis.chrome = chromeMock;
+  const defaultRule = { strategy: { type: 'freeform' } };
+  const carriers = [{ id: 'a', selected: true, tabs: [{ id: 'a', url: 'https://a.example/' }] }];
+  const preview = planDefaultRule({ rule: defaultRule, count: 1 });
+  const result = await executeWorkspaceLayout({ preset: { carriers, defaultRule } });
+  assert.match(preview.error, /Hub/);
+  assert.deepEqual(result, { ok: false, error: preview.error });
+  assert.deepEqual(winList, []);
+  assert.equal(store.size, 0);
+});
+
+test('followActive grid resizes a participating anchor and preserves an external anchor', async () => {
+  const active = { left: 50, top: 60, width: 800, height: 400 };
+  const rule = { anchor: { type: 'followActive' }, strategy: { type: 'grid', grid: { cols: 2, rows: 1 } } };
+  for (const external of [true, false]) {
+    const { chromeMock, winList } = createChromeMock({ windows: [
+      { id: 7, ...active, tabs: [{ id: 11, url: 'https://active.example/' }] }
+    ] });
+    globalThis.chrome = chromeMock;
+    const url = external ? 'https://other.example/' : 'https://active.example/';
+    const carriers = [{ id: 'c', selected: true, tabs: [{ id: 't', url }] }];
+    const preview = planDefaultRule({ rule, activeBounds: active, count: external ? 2 : 1, winBorderComp: false, keepExternalAnchor: external });
+    const result = await executeWorkspaceLayout({ preset: { defaultRule: rule, carriers }, anchorWindowId: 7, options: { winBorderComp: false } });
+    assert.equal(result.ok, true);
+    assert.equal(winList[0].width, external ? 800 : 400);
+    assert.deepEqual(winList.map(({ left, top, width, height }) => ({ left, top, width, height })),
+      preview.rects.map(({ overflowed, ...rect }) => rect));
+  }
+});
+
+test('standalone monitor references preserve Hub labels and primary-first fallback indices', () => {
+  const displays = [
+    { name: '\\\\.\\DISPLAY2', workArea: { left: -1600, top: 0, width: 1600, height: 960 } },
+    { name: 'Main', isPrimary: true, workArea: { left: 0, top: 0, width: 1920, height: 1040 } },
+    { name: 'Wide', workArea: { left: 1920, top: -100, width: 2000, height: 900 } }
+  ];
+  for (const [ref, left] of [
+    [{ fallbackIndex: 0 }, 0], [{ fallbackIndex: 1 }, -1600],
+    [{ label: '显示器 2 (1600×960)', width: 1600, height: 960, fallbackIndex: 2 }, -1600],
+    [{ label: 'Wide (2000×900)', fallbackIndex: 0 }, 1920]
+  ]) {
+    const rule = { anchor: { type: 'monitorArea', monitorArea: { display: ref } }, strategy: { type: 'stack' } };
+    assert.equal(planDefaultRule({ rule, displays, count: 1 }).workArea.left, left);
+  }
+});
+
+test('followActive restores only participating windows and withholds unknown restored geometry in preview', async () => {
+  const active = { left: -7, top: 0, width: 1934, height: 1047 };
+  const restored = { left: 20, top: 20, width: 640, height: 400 };
+  const rule = { anchor: { type: 'followActive' }, strategy: { type: 'stack' } };
+  const carrier = (id, selected) => ({ id, selected, tabs: [{ id, url: 'https://' + id + '.example/' }] });
+  for (const state of ['minimized', 'maximized', 'fullscreen']) {
+    const preview = planDefaultRule({ rule, activeBounds: { ...active, state }, count: 2, restoreActiveWindow: true });
+    assert.deepEqual(preview.rects, []);
+    assert.match(preview.error, /还原/);
+  }
+  for (const mode of ['participating', 'external', 'unchecked']) {
+    const { chromeMock, winList } = createChromeMock({ windows: [
+      { id: 7, ...active, state: 'maximized', tabs: [{ id: 11, url: 'https://active.example/' }] }
+    ] });
+    globalThis.chrome = chromeMock;
+    const update = chromeMock.windows.update;
+    chromeMock.windows.update = (id, props) => update(id, props.state === 'normal' ? { ...props, ...restored } : props);
+    const carriers = [carrier('other', true)];
+    if (mode !== 'external') carriers.unshift(carrier('active', mode === 'participating'));
+    const res = await executeWorkspaceLayout({ preset: { defaultRule: rule, carriers }, anchorWindowId: 7 });
+    assert.equal(res.ok, true);
+    const expected = mode === 'participating' ? restored : active;
+    assert.equal(winList[0].state, mode === 'participating' ? 'normal' : 'maximized');
+    for (const win of winList) {
+      const { left, top, width, height } = win;
+      assert.deepEqual({ left, top, width, height }, expected);
+    }
+  }
 });

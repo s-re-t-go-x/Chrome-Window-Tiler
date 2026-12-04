@@ -3,17 +3,25 @@ package model
 import (
 	"crypto/sha256"
 	"encoding/hex"
+	"encoding/json"
 	"fmt"
+	"math"
 	"strings"
 	"sync/atomic"
 	"time"
 )
 
+// Rect is a pure geometric value object used for configuration persistence (no runtime flags).
 type Rect struct {
-	Left       int  `json:"left"`
-	Top        int  `json:"top"`
-	Width      int  `json:"width"`
-	Height     int  `json:"height"`
+	Left   int `json:"left"`
+	Top    int `json:"top"`
+	Width  int `json:"width"`
+	Height int `json:"height"`
+}
+
+// LayoutRect wraps a computed Rect with runtime overflow state for preview and execution.
+type LayoutRect struct {
+	Rect
 	Overflowed bool `json:"overflowed,omitempty"`
 }
 
@@ -25,31 +33,162 @@ type DisplayInfo struct {
 	Primary  bool   `json:"primary"`
 }
 
-type Slot struct {
-	ID       string `json:"id"`
-	Name     string `json:"name"`
-	URL      string `json:"url"`
-	Selected *bool  `json:"selected,omitempty"`
+// DisplayRef is a stable display fingerprint resilient to monitor hot-plugging and re-indexing.
+type DisplayRef struct {
+	Primary       bool   `json:"primary,omitempty"`
+	Label         string `json:"label,omitempty"`
+	Width         int    `json:"width,omitempty"`
+	Height        int    `json:"height,omitempty"`
+	FallbackIndex int    `json:"fallbackIndex"`
 }
 
-func (s Slot) IsSelected() bool {
-	return s.Selected == nil || *s.Selected
+func DisplayRefForIndex(idx int) DisplayRef {
+	if idx < 0 {
+		idx = 0
+	}
+	return DisplayRef{FallbackIndex: idx}
 }
 
-type Group struct {
-	ID       string `json:"id"`
-	Name     string `json:"name"`
-	Selected bool   `json:"selected"`
-	Slots    []Slot `json:"slots"`
+func DisplayRefFromInfo(d DisplayInfo, idx int) DisplayRef {
+	if idx < 0 {
+		idx = 0
+	}
+	w, h := d.Bounds.Width, d.Bounds.Height
+	if w <= 0 || h <= 0 {
+		w, h = d.WorkArea.Width, d.WorkArea.Height
+	}
+	return DisplayRef{
+		Primary:       d.Primary,
+		Label:         strings.TrimSpace(d.Label),
+		Width:         w,
+		Height:        h,
+		FallbackIndex: idx,
+	}
+}
+
+func NormalizeDisplayRef(ref DisplayRef) DisplayRef {
+	idx := ref.FallbackIndex
+	if idx < 0 {
+		idx = 0
+	}
+	w, h := ref.Width, ref.Height
+	if w < 0 {
+		w = 0
+	}
+	if h < 0 {
+		h = 0
+	}
+	return DisplayRef{
+		Primary:       ref.Primary,
+		Label:         strings.TrimSpace(ref.Label),
+		Width:         w,
+		Height:        h,
+		FallbackIndex: idx,
+	}
+}
+
+// ---------------- Unified v3 Workspace Models ----------------
+
+const HubExtNamespace = "hub"
+
+type TabSlot struct {
+	ID   string `json:"id"`
+	Name string `json:"name"`
+	URL  string `json:"url"`
+}
+
+// HubCarrierMeta is Hub-specific orchestration metadata stored inside Carrier.Ext["hub"].
+// Single-extension core ignores Ext and preserves it opaquely.
+type HubCarrierMeta struct {
+	Rule         *ZoneRule `json:"rule,omitempty"`
+	Rank         string    `json:"rank,omitempty"`
+	FreeformRect *Rect     `json:"freeformRect,omitempty"`
+}
+
+// Carrier unifies single-tab windows (len(Tabs)==1) and multi-tab window groups (len(Tabs)>1).
+type Carrier struct {
+	ID       string         `json:"id"`
+	Name     string         `json:"name"`
+	Selected bool           `json:"selected"`
+	Tabs     []TabSlot      `json:"tabs"`
+	Ext      map[string]any `json:"ext,omitempty"`
+}
+
+func (c Carrier) GetHubMeta() (HubCarrierMeta, bool) {
+	if c.Ext == nil {
+		return HubCarrierMeta{}, false
+	}
+	raw, ok := c.Ext[HubExtNamespace]
+	if !ok || raw == nil {
+		return HubCarrierMeta{}, false
+	}
+	if m, ok := raw.(HubCarrierMeta); ok {
+		return m, true
+	}
+	if mp, ok := raw.(*HubCarrierMeta); ok && mp != nil {
+		return *mp, true
+	}
+	b, err := json.Marshal(raw)
+	if err != nil {
+		return HubCarrierMeta{}, false
+	}
+	var out HubCarrierMeta
+	if err := json.Unmarshal(b, &out); err != nil {
+		return HubCarrierMeta{}, false
+	}
+	return out, true
+}
+
+func (c *Carrier) SetHubMeta(meta *HubCarrierMeta) {
+	if meta == nil || (meta.Rule == nil && meta.Rank == "" && meta.FreeformRect == nil) {
+		if c.Ext != nil {
+			delete(c.Ext, HubExtNamespace)
+			if len(c.Ext) == 0 {
+				c.Ext = nil
+			}
+		}
+		return
+	}
+	if c.Ext == nil {
+		c.Ext = make(map[string]any)
+	}
+	cp := CloneHubCarrierMeta(*meta)
+	c.Ext[HubExtNamespace] = cp
+}
+
+func CloneHubCarrierMeta(m HubCarrierMeta) HubCarrierMeta {
+	out := HubCarrierMeta{Rank: m.Rank}
+	if m.Rule != nil {
+		r := NormalizeZoneRule(*m.Rule)
+		out.Rule = &r
+	}
+	if m.FreeformRect != nil && IsValidBounds(m.FreeformRect) {
+		fr := NormalizeRect(*m.FreeformRect)
+		out.FreeformRect = &fr
+	}
+	return out
+}
+
+func cloneExtMap(in map[string]any) map[string]any {
+	if len(in) == 0 {
+		return nil
+	}
+	b, err := json.Marshal(in)
+	if err != nil {
+		return nil
+	}
+	var out map[string]any
+	if err := json.Unmarshal(b, &out); err != nil {
+		return nil
+	}
+	return out
 }
 
 type Preset struct {
-	ID                 string  `json:"id"`
-	Name               string  `json:"name"`
-	AnchorMode         string  `json:"anchorMode"`
-	LockedAnchorBounds *Rect   `json:"lockedAnchorBounds"`
-	IndependentSlots   []Slot  `json:"independentSlots"`
-	Groups             []Group `json:"groups"`
+	ID          string    `json:"id"`
+	Name        string    `json:"name"`
+	DefaultRule ZoneRule  `json:"defaultRule"`
+	Carriers    []Carrier `json:"carriers"`
 }
 
 type URLTemplate struct {
@@ -59,21 +198,19 @@ type URLTemplate struct {
 	Note    string `json:"note"`
 }
 
-type LayoutOptions struct {
-	Gap                int    `json:"gap"`
-	WrapMode           string `json:"wrapMode"`
-	OrderPriority      string `json:"orderPriority"`
-	WinBorderComp      bool   `json:"winBorderComp"`
-	ReuseBlankAnchor   bool   `json:"reuseBlankAnchor"`
-	MinimizeUnselected bool   `json:"minimizeUnselected"`
+type ExtensionOptions struct {
+	WinBorderComp           bool `json:"winBorderComp"`
+	ReuseBlankAnchor        bool `json:"reuseBlankAnchor"`
+	MinimizeUnselected      bool `json:"minimizeUnselected"`
+	AllowExtendedUrlSchemes bool `json:"allowExtendedUrlSchemes,omitempty"`
 }
 
 type Workspace struct {
-	Version        int           `json:"version"`
-	Presets        []Preset      `json:"presets"`
-	ActivePresetID string        `json:"activePresetId"`
-	URLTemplates   []URLTemplate `json:"urlTemplates"`
-	Options        LayoutOptions `json:"options"`
+	Version        int              `json:"version"` // 3
+	Presets        []Preset         `json:"presets"`
+	ActivePresetID string           `json:"activePresetId"`
+	URLTemplates   []URLTemplate    `json:"urlTemplates"`
+	Options        ExtensionOptions `json:"options"`
 }
 
 type SlotBinding struct {
@@ -81,7 +218,7 @@ type SlotBinding struct {
 	LastAppliedURL string `json:"lastAppliedUrl"`
 }
 
-// ---------------- Multi-Zone & Zero-Cache Hub Models ----------------
+// ---------------- Multi-Zone & Zero-Cache Hub Models (v3) ----------------
 
 const ZoneEquivTolPx = 8
 
@@ -90,35 +227,54 @@ type GlobalDesktopSettings struct {
 	MinimizeUnselected bool `json:"minimizeUnselected"`
 }
 
+type MonitorAreaAnchor struct {
+	Display    DisplayRef `json:"display"`
+	AreaPreset string     `json:"areaPreset"` // "full" | "leftHalf" | "rightHalf"
+}
+
 type ZoneAnchor struct {
-	Type         string `json:"type"`         // "monitorArea" | "fixedRect" | "followActive"
-	DisplayIndex int    `json:"displayIndex"` // target display index for monitorArea
-	AreaPreset   string `json:"areaPreset"`   // "full" | "leftHalf" | "rightHalf"
-	FixedRect    Rect   `json:"fixedRect"`    // used when Type == "fixedRect"
+	Type        string             `json:"type"` // "monitorArea" | "fixedRect" | "followActive"
+	MonitorArea *MonitorAreaAnchor `json:"monitorArea,omitempty"`
+	FixedRect   *Rect              `json:"fixedRect,omitempty"`
+}
+
+type TileStrategy struct {
+	Gap            int    `json:"gap"`
+	WrapMode       string `json:"wrapMode"`                 // "anchor" | "screenLeft"
+	Width          int    `json:"width,omitempty"`          // optional custom window width
+	Height         int    `json:"height,omitempty"`         // optional custom window height
+	MaxPerRow      int    `json:"maxPerRow,omitempty"`      // 0 = auto wrap by screen width
+	BreakByProfile bool   `json:"breakByProfile,omitempty"` // force new row when ProfileUID changes
+}
+
+type GridStrategy struct {
+	Cols int `json:"cols"`
+	Rows int `json:"rows"`
+	Gap  int `json:"gap"`
+}
+
+type CascadeStrategy struct {
+	OffsetX int `json:"offsetX"`
+	OffsetY int `json:"offsetY"`
 }
 
 type ZoneStrategy struct {
-	Type       string `json:"type"`                 // "tile" | "grid" | "cascade" | "stack" | "freeform"
-	Gap        int    `json:"gap"`                  // px gap for tile/grid
-	WrapMode   string `json:"wrapMode"`             // "anchor" | "screenLeft" for tile
-	Cols       int    `json:"cols"`                 // grid cols
-	Rows       int    `json:"rows"`                 // grid rows
-	OffsetX    int    `json:"offsetX"`              // cascade dx
-	OffsetY    int    `json:"offsetY"`              // cascade dy
-	TileWidth  int    `json:"tileWidth,omitempty"`  // optional custom window width for tile
-	TileHeight int    `json:"tileHeight,omitempty"` // optional custom window height for tile
+	Type    string           `json:"type"` // "tile" | "grid" | "cascade" | "stack" | "freeform"
+	Tile    *TileStrategy    `json:"tile,omitempty"`
+	Grid    *GridStrategy    `json:"grid,omitempty"`
+	Cascade *CascadeStrategy `json:"cascade,omitempty"`
 }
 
 // ZoneRule describes the shape and identity attributes of a layout zone (without persistent ID).
 type ZoneRule struct {
-	Name     string       `json:"name"`
+	Name     string       `json:"name,omitempty"`
 	Anchor   ZoneAnchor   `json:"anchor"`
 	Strategy ZoneStrategy `json:"strategy"`
 }
 
 type LayoutZone struct {
 	ID          string       `json:"id"`
-	Name        string       `json:"name"`
+	Name        string       `json:"name,omitempty"`
 	DisplayName string       `json:"displayName,omitempty"`
 	Anchor      ZoneAnchor   `json:"anchor"`
 	Strategy    ZoneStrategy `json:"strategy"`
@@ -144,19 +300,12 @@ type HubSettings struct {
 	Global  GlobalDesktopSettings `json:"global"`
 }
 
-// CarrierPlacement is opaque zone placement metadata stored inside each extension's HUB_META.
-type CarrierPlacement struct {
-	Zone         *ZoneRule `json:"zone,omitempty"`
-	ZoneOrder    int       `json:"zoneOrder"`
-	FreeformRect *Rect     `json:"freeformRect,omitempty"`
-}
-
+// HubMeta holds lightweight profile-level Hub metadata (Alias only; per-carrier orchestration lives in Carrier.Ext["hub"]).
 type HubMeta struct {
-	Alias      string                      `json:"alias"`
-	Placements map[string]CarrierPlacement `json:"placements"`
+	Alias string `json:"alias"`
 }
 
-// LiveProfile exists ONLY in memory while the browser extension SSE stream is connected.
+// LiveProfile exists ONLY in memory while the browser extension WebSocket stream is connected.
 type LiveProfile struct {
 	UID                string                 `json:"uid"`
 	Alias              string                 `json:"alias"`
@@ -172,31 +321,34 @@ type LiveProfile struct {
 	ActiveWindowBounds *Rect                  `json:"activeWindowBounds,omitempty"`
 }
 
-// WindowUnit unifies independent slots and multi-tab groups as schedulable windows.
+// WindowUnit is the unified schedulable window in Layout IR.
 type WindowUnit struct {
-	ID           string `json:"id"` // profileUid + "::" + carrierKey
-	ProfileUID   string `json:"profileUid"`
-	ProfileAlias string `json:"profileAlias"`
-	ProfileColor string `json:"profileColor"`
-	CarrierKey   string `json:"carrierKey"`
-	Kind         string `json:"kind"` // "independent" | "group"
-	Title        string `json:"title"`
-	Sub          string `json:"sub"`
-	TabCount     int    `json:"tabCount"`
-	Bound        bool   `json:"bound"`
-	FirstTabID   int    `json:"firstTabId"`
-	Selected     bool   `json:"selected"`
-	ZoneID       string `json:"zoneId"` // runtime derived zoneKey, or "none" when unassigned
-	ZoneOrder    int    `json:"zoneOrder"`
-	FreeformRect *Rect  `json:"freeformRect,omitempty"`
+	ID              string     `json:"id"` // profileUid + "::" + carrierId
+	ProfileUID      string     `json:"profileUid"`
+	ProfileAlias    string     `json:"profileAlias"`
+	ProfileColor    string     `json:"profileColor"`
+	CarrierID       string     `json:"carrierId"`
+	Title           string     `json:"title"`
+	Sub             string     `json:"sub"`
+	TabCount        int        `json:"tabCount"`
+	Bound           bool       `json:"bound"`
+	FirstTabID      int        `json:"firstTabId"`
+	Selected        bool       `json:"selected"`
+	HasRuleOverride bool       `json:"hasRuleOverride,omitempty"`
+	ZoneID          string     `json:"zoneId"` // runtime derived zoneKey, or "none" when unassigned
+	Rank            string     `json:"rank,omitempty"`
+	SortRank        string     `json:"-"`
+	FreeformRect    *Rect      `json:"freeformRect,omitempty"`
+	TargetRect      LayoutRect `json:"targetRect"`
 }
 
 type ZoneProjection struct {
-	Zone          LayoutZone   `json:"zone"`
-	Units         []WindowUnit `json:"units"`
-	DisplayIndex  int          `json:"displayIndex"`
-	WorkArea      Rect         `json:"workArea"`
-	OverflowCount int          `json:"overflowCount"`
+	Zone           LayoutZone   `json:"zone"`
+	Units          []WindowUnit `json:"units"`
+	DisplayIndex   int          `json:"displayIndex"`
+	DisplayMissing bool         `json:"displayMissing,omitempty"`
+	WorkArea       Rect         `json:"workArea"`
+	OverflowCount  int          `json:"overflowCount"`
 }
 
 type PreviewTile struct {
@@ -211,25 +363,43 @@ type PreviewTile struct {
 	Overflowed   bool   `json:"overflowed"`
 }
 
+// MergeSuggestion is a read-only UI recommendation for merging geometrically similar tile zones.
+type MergeSuggestion struct {
+	ID                        string   `json:"id"`
+	DisplayIndex              int      `json:"displayIndex"`
+	ZoneKeys                  []string `json:"zoneKeys"`
+	ZoneNames                 []string `json:"zoneNames"`
+	UnitCount                 int      `json:"unitCount"`
+	TileWidth                 int      `json:"tileWidth"`
+	TileHeight                int      `json:"tileHeight"`
+	RecommendedBreakByProfile bool     `json:"recommendedBreakByProfile"`
+	Reason                    string   `json:"reason"`
+}
+
+// PendingPair represents an unauthenticated browser Profile awaiting user approval in Hub.
+type PendingPair struct {
+	UID           string `json:"uid"`
+	Alias         string `json:"alias"`
+	RequestedAt   int64  `json:"requestedAt"`
+	AlreadyPaired bool   `json:"alreadyPaired,omitempty"`
+}
+
 type HubStateView struct {
 	Settings              HubSettings              `json:"settings"`
 	Profiles              []LiveProfile            `json:"profiles"`
+	PendingPairs          []PendingPair            `json:"pendingPairs,omitempty"`
+	PairOpenUntil         int64                    `json:"pairOpenUntil,omitempty"`
 	ZoneProjections       []ZoneProjection         `json:"zoneProjections"`
 	UnassignedUnits       []WindowUnit             `json:"unassignedUnits"`
 	Displays              []DisplayInfo            `json:"displays"`
 	DisplaySource         string                   `json:"displaySource"`
 	PreviewTilesByDisplay map[string][]PreviewTile `json:"previewTilesByDisplay"`
+	MergeSuggestions      []MergeSuggestion        `json:"mergeSuggestions,omitempty"`
 }
 
 type ZoneMutationResult struct {
 	State         HubStateView `json:"state"`
 	ActiveZoneKey string       `json:"activeZoneKey"`
-}
-
-type ExportZipResult struct {
-	FileName     string `json:"fileName"`
-	Base64Data   string `json:"base64Data"`
-	ProfileCount int    `json:"profileCount"`
 }
 
 type SaveExportResult struct {
@@ -276,10 +446,6 @@ type GlobalActionResult struct {
 	Errors        []string `json:"errors,omitempty"`
 }
 
-func BoolPtr(v bool) *bool {
-	return &v
-}
-
 func DefaultTemplates() []URLTemplate {
 	return []URLTemplate{
 		{ID: "tpl-messenger", Name: "Messenger 小组", Pattern: "https://www.messenger.com/t/{id}", Note: ""},
@@ -287,26 +453,39 @@ func DefaultTemplates() []URLTemplate {
 	}
 }
 
+func DefaultPresetRule() ZoneRule {
+	return ZoneRule{
+		Name: "",
+		Anchor: ZoneAnchor{
+			Type: "followActive",
+		},
+		Strategy: ZoneStrategy{
+			Type: "tile",
+			Tile: &TileStrategy{
+				Gap:      0,
+				WrapMode: "anchor",
+			},
+		},
+	}
+}
+
 func DefaultWorkspace() Workspace {
 	return Workspace{
-		Version: 2,
+		Version: 3,
 		Presets: []Preset{
 			{
-				ID:               "preset-default",
-				Name:             "默认方案",
-				AnchorMode:       "followActive",
-				IndependentSlots: []Slot{},
-				Groups:           []Group{},
+				ID:          "preset-default",
+				Name:        "默认方案",
+				DefaultRule: DefaultPresetRule(),
+				Carriers:    []Carrier{},
 			},
 		},
 		ActivePresetID: "preset-default",
 		URLTemplates:   DefaultTemplates(),
-		Options: LayoutOptions{
-			Gap:              0,
-			WrapMode:         "anchor",
-			OrderPriority:    "groupsFirst",
-			WinBorderComp:    true,
-			ReuseBlankAnchor: true,
+		Options: ExtensionOptions{
+			WinBorderComp:      true,
+			ReuseBlankAnchor:   true,
+			MinimizeUnselected: false,
 		},
 	}
 }
@@ -315,15 +494,19 @@ func DefaultDraftZoneRule() ZoneRule {
 	return ZoneRule{
 		Name: "",
 		Anchor: ZoneAnchor{
-			Type:         "monitorArea",
-			DisplayIndex: 0,
-			AreaPreset:   "full",
+			Type: "monitorArea",
+			MonitorArea: &MonitorAreaAnchor{
+				Display:    DisplayRefForIndex(0),
+				AreaPreset: "full",
+			},
 		},
 		Strategy: ZoneStrategy{
 			Type: "grid",
-			Cols: 3,
-			Rows: 2,
-			Gap:  0,
+			Grid: &GridStrategy{
+				Cols: 3,
+				Rows: 2,
+				Gap:  0,
+			},
 		},
 	}
 }
@@ -360,11 +543,34 @@ func NormalizeRect(r Rect) Rect {
 		h = 520
 	}
 	return Rect{
-		Left:       r.Left,
-		Top:        r.Top,
-		Width:      w,
-		Height:     h,
-		Overflowed: r.Overflowed,
+		Left:   r.Left,
+		Top:    r.Top,
+		Width:  w,
+		Height: h,
+	}
+}
+
+// QuantizePx rounds v to the nearest multiple of ZoneEquivTolPx (8px) for transitive equivalence.
+func QuantizePx(v int) int {
+	return int(math.Round(float64(v)/float64(ZoneEquivTolPx))) * ZoneEquivTolPx
+}
+
+// QuantizeRect normalizes and snaps a Rect to the 8px quantization grid.
+func QuantizeRect(r Rect) Rect {
+	nr := NormalizeRect(r)
+	w := QuantizePx(nr.Width)
+	if w < 200 {
+		w = 200
+	}
+	h := QuantizePx(nr.Height)
+	if h < 150 {
+		h = 152
+	}
+	return Rect{
+		Left:   QuantizePx(nr.Left),
+		Top:    QuantizePx(nr.Top),
+		Width:  w,
+		Height: h,
 	}
 }
 
@@ -412,76 +618,58 @@ func NormalizeWorkspace(ws Workspace) Workspace {
 			name = fmt.Sprintf("方案 %d", pIdx+1)
 		}
 
-		indSlots := make([]Slot, 0, len(p.IndependentSlots))
-		for sIdx, s := range p.IndependentSlots {
-			sid := strings.TrimSpace(s.ID)
-			if sid == "" {
-				sid = fmt.Sprintf("slot-%d-%d", pIdx, sIdx)
-			}
-			sname := strings.TrimSpace(s.Name)
-			if sname == "" {
-				sname = fmt.Sprintf("分页 %d", sIdx+1)
-			}
-			sel := s.IsSelected()
-			indSlots = append(indSlots, Slot{
-				ID:       sid,
-				Name:     sname,
-				URL:      strings.TrimSpace(s.URL),
-				Selected: &sel,
-			})
+		defRule := p.DefaultRule
+		if defRule.Anchor.Type == "" && defRule.Strategy.Type == "" {
+			defRule = DefaultPresetRule()
+		} else {
+			defRule = NormalizeZoneRule(defRule)
 		}
 
-		groups := make([]Group, 0, len(p.Groups))
-		for gIdx, g := range p.Groups {
-			gid := strings.TrimSpace(g.ID)
-			if gid == "" {
-				gid = fmt.Sprintf("grp-%d-%d", pIdx, gIdx)
+		carriers := make([]Carrier, 0, len(p.Carriers))
+		for cIdx, c := range p.Carriers {
+			cid := strings.TrimSpace(c.ID)
+			if cid == "" {
+				cid = fmt.Sprintf("car-%d-%d", pIdx, cIdx)
 			}
-			gname := strings.TrimSpace(g.Name)
-			if gname == "" {
-				gname = fmt.Sprintf("窗口组 %d", gIdx+1)
+			cname := strings.TrimSpace(c.Name)
+			if cname == "" {
+				cname = fmt.Sprintf("窗口 %d", cIdx+1)
 			}
-			gSlots := make([]Slot, 0, len(g.Slots))
-			for sIdx, s := range g.Slots {
-				sid := strings.TrimSpace(s.ID)
-				if sid == "" {
-					sid = fmt.Sprintf("gslot-%d-%d", gIdx, sIdx)
+			tabs := make([]TabSlot, 0, len(c.Tabs))
+			for tIdx, tab := range c.Tabs {
+				tid := strings.TrimSpace(tab.ID)
+				if tid == "" {
+					tid = fmt.Sprintf("tab-%d-%d-%d", pIdx, cIdx, tIdx)
 				}
-				sname := strings.TrimSpace(s.Name)
-				if sname == "" {
-					sname = fmt.Sprintf("分页 %d", sIdx+1)
+				tname := strings.TrimSpace(tab.Name)
+				if tname == "" {
+					tname = fmt.Sprintf("分页 %d", tIdx+1)
 				}
-				gSlots = append(gSlots, Slot{
-					ID:   sid,
-					Name: sname,
-					URL:  strings.TrimSpace(s.URL),
+				tabs = append(tabs, TabSlot{
+					ID:   tid,
+					Name: tname,
+					URL:  strings.TrimSpace(tab.URL),
 				})
 			}
-			groups = append(groups, Group{
-				ID:       gid,
-				Name:     gname,
-				Selected: g.Selected,
-				Slots:    gSlots,
-			})
-		}
-
-		var locked *Rect
-		anchorMode := "followActive"
-		if IsValidBounds(p.LockedAnchorBounds) {
-			norm := NormalizeRect(*p.LockedAnchorBounds)
-			locked = &norm
-			if p.AnchorMode == "lockedBounds" {
-				anchorMode = "lockedBounds"
+			ext := cloneExtMap(c.Ext)
+			nc := Carrier{
+				ID:       cid,
+				Name:     cname,
+				Selected: c.Selected,
+				Tabs:     tabs,
+				Ext:      ext,
 			}
+			if hm, ok := nc.GetHubMeta(); ok {
+				nc.SetHubMeta(&hm)
+			}
+			carriers = append(carriers, nc)
 		}
 
 		presets = append(presets, Preset{
-			ID:                 id,
-			Name:               name,
-			AnchorMode:         anchorMode,
-			LockedAnchorBounds: locked,
-			IndependentSlots:   indSlots,
-			Groups:             groups,
+			ID:          id,
+			Name:        name,
+			DefaultRule: defRule,
+			Carriers:    carriers,
 		})
 	}
 
@@ -493,32 +681,21 @@ func NormalizeWorkspace(ws Workspace) Workspace {
 		}
 	}
 
-	wrapMode := "anchor"
-	if ws.Options.WrapMode == "screenLeft" {
-		wrapMode = "screenLeft"
-	}
-	orderPriority := "groupsFirst"
-	if ws.Options.OrderPriority == "independentFirst" {
-		orderPriority = "independentFirst"
-	}
-
 	return Workspace{
-		Version:        2,
+		Version:        3,
 		Presets:        presets,
 		ActivePresetID: activeID,
 		URLTemplates:   NormalizeTemplates(ws.URLTemplates),
-		Options: LayoutOptions{
-			Gap:                ws.Options.Gap,
-			WrapMode:           wrapMode,
-			OrderPriority:      orderPriority,
-			WinBorderComp:      ws.Options.WinBorderComp,
-			ReuseBlankAnchor:   ws.Options.ReuseBlankAnchor,
-			MinimizeUnselected: ws.Options.MinimizeUnselected,
+		Options: ExtensionOptions{
+			WinBorderComp:           ws.Options.WinBorderComp,
+			ReuseBlankAnchor:        ws.Options.ReuseBlankAnchor,
+			MinimizeUnselected:      ws.Options.MinimizeUnselected,
+			AllowExtendedUrlSchemes: ws.Options.AllowExtendedUrlSchemes,
 		},
 	}
 }
 
-// NormalizeZoneRule trims Name and prunes fields unused by the active anchor/strategy types.
+// NormalizeZoneRule trims Name, prunes unused nested branches, and snaps fixedRect/tile sizes to 8px grid.
 func NormalizeZoneRule(r ZoneRule) ZoneRule {
 	name := strings.TrimSpace(r.Name)
 
@@ -529,14 +706,16 @@ func NormalizeZoneRule(r ZoneRule) ZoneRule {
 
 	var a ZoneAnchor
 	if sType == "freeform" {
-		dispIdx := r.Anchor.DisplayIndex
-		if dispIdx < 0 {
-			dispIdx = 0
+		var disp DisplayRef
+		if r.Anchor.MonitorArea != nil {
+			disp = NormalizeDisplayRef(r.Anchor.MonitorArea.Display)
 		}
 		a = ZoneAnchor{
-			Type:         "monitorArea",
-			DisplayIndex: dispIdx,
-			AreaPreset:   "full",
+			Type: "monitorArea",
+			MonitorArea: &MonitorAreaAnchor{
+				Display:    disp,
+				AreaPreset: "full",
+			},
 		}
 		return ZoneRule{
 			Name:   name,
@@ -553,81 +732,97 @@ func NormalizeZoneRule(r ZoneRule) ZoneRule {
 	}
 	switch aType {
 	case "monitorArea":
-		dispIdx := r.Anchor.DisplayIndex
-		if dispIdx < 0 {
-			dispIdx = 0
-		}
-		preset := r.Anchor.AreaPreset
-		if preset != "leftHalf" && preset != "rightHalf" {
-			preset = "full"
+		var disp DisplayRef
+		preset := "full"
+		if r.Anchor.MonitorArea != nil {
+			disp = NormalizeDisplayRef(r.Anchor.MonitorArea.Display)
+			if r.Anchor.MonitorArea.AreaPreset == "leftHalf" || r.Anchor.MonitorArea.AreaPreset == "rightHalf" {
+				preset = r.Anchor.MonitorArea.AreaPreset
+			}
 		}
 		a = ZoneAnchor{
-			Type:         "monitorArea",
-			DisplayIndex: dispIdx,
-			AreaPreset:   preset,
+			Type: "monitorArea",
+			MonitorArea: &MonitorAreaAnchor{
+				Display:    disp,
+				AreaPreset: preset,
+			},
 		}
 	case "followActive":
 		a = ZoneAnchor{
 			Type: "followActive",
 		}
 	case "fixedRect":
-		fr := NormalizeRect(r.Anchor.FixedRect)
-		fr.Overflowed = false
+		var raw Rect
+		if r.Anchor.FixedRect != nil {
+			raw = *r.Anchor.FixedRect
+		}
+		q := QuantizeRect(raw)
 		a = ZoneAnchor{
 			Type:      "fixedRect",
-			FixedRect: fr,
+			FixedRect: &q,
 		}
 	}
 
-	var s ZoneStrategy
-	s.Type = sType
+	s := ZoneStrategy{Type: sType}
 	switch sType {
 	case "grid":
-		cols := r.Strategy.Cols
+		cols, rows, gap := 3, 2, 0
+		if r.Strategy.Grid != nil {
+			cols = r.Strategy.Grid.Cols
+			rows = r.Strategy.Grid.Rows
+			gap = r.Strategy.Grid.Gap
+		}
 		if cols < 1 {
 			cols = 3
 		} else if cols > 12 {
 			cols = 12
 		}
-		rows := r.Strategy.Rows
 		if rows < 1 {
 			rows = 2
 		} else if rows > 12 {
 			rows = 12
 		}
-		gap := max(-20, min(60, r.Strategy.Gap))
-		s.Cols = cols
-		s.Rows = rows
-		s.Gap = gap
+		gap = max(-20, min(60, gap))
+		s.Grid = &GridStrategy{
+			Cols: cols,
+			Rows: rows,
+			Gap:  gap,
+		}
 	case "tile":
-		gap := max(-20, min(60, r.Strategy.Gap))
-		wrapMode := "anchor"
-		if r.Strategy.WrapMode == "screenLeft" {
-			wrapMode = "screenLeft"
-		}
-		s.Gap = gap
-		s.WrapMode = wrapMode
-		if a.Type == "monitorArea" {
-			if r.Strategy.TileWidth > 0 {
-				s.TileWidth = max(200, min(3840, r.Strategy.TileWidth))
+		ts := TileStrategy{WrapMode: "anchor"}
+		if r.Strategy.Tile != nil {
+			ts.Gap = max(-20, min(60, r.Strategy.Tile.Gap))
+			if r.Strategy.Tile.WrapMode == "screenLeft" {
+				ts.WrapMode = "screenLeft"
 			}
-			if r.Strategy.TileHeight > 0 {
-				s.TileHeight = max(150, min(2160, r.Strategy.TileHeight))
+			if r.Strategy.Tile.MaxPerRow > 0 {
+				ts.MaxPerRow = min(24, r.Strategy.Tile.MaxPerRow)
+			}
+			ts.BreakByProfile = r.Strategy.Tile.BreakByProfile
+			if a.Type == "monitorArea" {
+				if r.Strategy.Tile.Width > 0 {
+					ts.Width = QuantizePx(max(200, min(3840, r.Strategy.Tile.Width)))
+				}
+				if r.Strategy.Tile.Height > 0 {
+					ts.Height = QuantizePx(max(150, min(2160, r.Strategy.Tile.Height)))
+				}
 			}
 		}
+		s.Tile = &ts
 	case "cascade":
-		ox := r.Strategy.OffsetX
-		if ox <= 0 {
-			ox = 28
+		ox, oy := 28, 28
+		if r.Strategy.Cascade != nil {
+			if r.Strategy.Cascade.OffsetX > 0 {
+				ox = max(8, min(120, r.Strategy.Cascade.OffsetX))
+			}
+			if r.Strategy.Cascade.OffsetY > 0 {
+				oy = max(8, min(120, r.Strategy.Cascade.OffsetY))
+			}
 		}
-		ox = max(8, min(120, ox))
-		oy := r.Strategy.OffsetY
-		if oy <= 0 {
-			oy = 28
+		s.Cascade = &CascadeStrategy{
+			OffsetX: ox,
+			OffsetY: oy,
 		}
-		oy = max(8, min(120, oy))
-		s.OffsetX = ox
-		s.OffsetY = oy
 	case "stack":
 		// No extra strategy fields
 	}
@@ -639,167 +834,60 @@ func NormalizeZoneRule(r ZoneRule) ZoneRule {
 	}
 }
 
-func absInt(v int) int {
-	if v < 0 {
-		return -v
-	}
-	return v
-}
-
-// ZoneRulesEquivalent determines whether two ZoneRules represent the same duck-typed zone.
-func ZoneRulesEquivalent(a, b ZoneRule) bool {
-	na := NormalizeZoneRule(a)
-	nb := NormalizeZoneRule(b)
-
-	if na.Name != "" && nb.Name != "" && na.Name != nb.Name {
-		return false
-	}
-	if na.Anchor.Type != nb.Anchor.Type {
-		return false
-	}
-	switch na.Anchor.Type {
-	case "monitorArea":
-		if na.Anchor.DisplayIndex != nb.Anchor.DisplayIndex {
-			return false
-		}
-		if na.Strategy.Type != "freeform" && na.Anchor.AreaPreset != nb.Anchor.AreaPreset {
-			return false
-		}
-	case "fixedRect":
-		ra, rb := na.Anchor.FixedRect, nb.Anchor.FixedRect
-		if absInt(ra.Left-rb.Left) > ZoneEquivTolPx ||
-			absInt(ra.Top-rb.Top) > ZoneEquivTolPx ||
-			absInt(ra.Width-rb.Width) > ZoneEquivTolPx ||
-			absInt(ra.Height-rb.Height) > ZoneEquivTolPx {
-			return false
-		}
-	}
-
-	if na.Strategy.Type != nb.Strategy.Type {
-		return false
-	}
-	switch na.Strategy.Type {
-	case "grid":
-		return na.Strategy.Cols == nb.Strategy.Cols &&
-			na.Strategy.Rows == nb.Strategy.Rows &&
-			na.Strategy.Gap == nb.Strategy.Gap
-	case "tile":
-		if na.Strategy.Gap != nb.Strategy.Gap || na.Strategy.WrapMode != nb.Strategy.WrapMode {
-			return false
-		}
-		if na.Anchor.Type == "monitorArea" {
-			if absInt(na.Strategy.TileWidth-nb.Strategy.TileWidth) > ZoneEquivTolPx ||
-				absInt(na.Strategy.TileHeight-nb.Strategy.TileHeight) > ZoneEquivTolPx {
-				return false
-			}
-		}
-		return true
-	case "cascade":
-		return na.Strategy.OffsetX == nb.Strategy.OffsetX && na.Strategy.OffsetY == nb.Strategy.OffsetY
-	case "stack", "freeform":
-		return true
-	}
-	return false
+func displayRefCanonical(ref DisplayRef) string {
+	nr := NormalizeDisplayRef(ref)
+	return fmt.Sprintf("%t:%q:%dx%d:%d", nr.Primary, nr.Label, nr.Width, nr.Height, nr.FallbackIndex)
 }
 
 // CanonicalZoneRuleString returns a deterministic canonical serialization string for a normalized ZoneRule.
 func CanonicalZoneRuleString(r ZoneRule) string {
 	nr := NormalizeZoneRule(r)
-	return fmt.Sprintf(
-		"n=%q|a=%s:%d:%s:%d,%d,%d,%d|s=%s:%d:%d:%d:%s:%d,%d:%d,%d",
-		nr.Name,
-		nr.Anchor.Type,
-		nr.Anchor.DisplayIndex,
-		nr.Anchor.AreaPreset,
-		nr.Anchor.FixedRect.Left,
-		nr.Anchor.FixedRect.Top,
-		nr.Anchor.FixedRect.Width,
-		nr.Anchor.FixedRect.Height,
-		nr.Strategy.Type,
-		nr.Strategy.Cols,
-		nr.Strategy.Rows,
-		nr.Strategy.Gap,
-		nr.Strategy.WrapMode,
-		nr.Strategy.TileWidth,
-		nr.Strategy.TileHeight,
-		nr.Strategy.OffsetX,
-		nr.Strategy.OffsetY,
-	)
+
+	var aPart string
+	switch nr.Anchor.Type {
+	case "monitorArea":
+		ma := nr.Anchor.MonitorArea
+		aPart = fmt.Sprintf("monitorArea:%s:%s", displayRefCanonical(ma.Display), ma.AreaPreset)
+	case "fixedRect":
+		fr := nr.Anchor.FixedRect
+		aPart = fmt.Sprintf("fixedRect:%d,%d,%d,%d", fr.Left, fr.Top, fr.Width, fr.Height)
+	case "followActive":
+		aPart = "followActive"
+	}
+
+	var sPart string
+	switch nr.Strategy.Type {
+	case "grid":
+		g := nr.Strategy.Grid
+		sPart = fmt.Sprintf("grid:%dx%d:%d", g.Cols, g.Rows, g.Gap)
+	case "tile":
+		t := nr.Strategy.Tile
+		sPart = fmt.Sprintf("tile:%d:%s:%dx%d:%d:%t", t.Gap, t.WrapMode, t.Width, t.Height, t.MaxPerRow, t.BreakByProfile)
+	case "cascade":
+		c := nr.Strategy.Cascade
+		sPart = fmt.Sprintf("cascade:%d,%d", c.OffsetX, c.OffsetY)
+	case "stack":
+		sPart = "stack"
+	case "freeform":
+		sPart = "freeform"
+	}
+
+	return fmt.Sprintf("n=%q|a=%s|s=%s", nr.Name, aPart, sPart)
 }
 
-func cmpInt(a, b int) int {
-	if a < b {
-		return -1
-	}
-	if a > b {
-		return 1
-	}
-	return 0
+func ZoneRulesEquivalent(a, b ZoneRule) bool {
+	return CanonicalZoneRuleString(a) == CanonicalZoneRuleString(b)
 }
 
-// CompareZoneRules establishes a strict total deterministic ordering over normalized ZoneRules.
 func CompareZoneRules(a, b ZoneRule) int {
-	na := NormalizeZoneRule(a)
-	nb := NormalizeZoneRule(b)
-
-	if c := strings.Compare(na.Anchor.Type, nb.Anchor.Type); c != 0 {
-		return c
-	}
-	if c := cmpInt(na.Anchor.DisplayIndex, nb.Anchor.DisplayIndex); c != 0 {
-		return c
-	}
-	if c := strings.Compare(na.Anchor.AreaPreset, nb.Anchor.AreaPreset); c != 0 {
-		return c
-	}
-	if c := cmpInt(na.Anchor.FixedRect.Top, nb.Anchor.FixedRect.Top); c != 0 {
-		return c
-	}
-	if c := cmpInt(na.Anchor.FixedRect.Left, nb.Anchor.FixedRect.Left); c != 0 {
-		return c
-	}
-	if c := cmpInt(na.Anchor.FixedRect.Width, nb.Anchor.FixedRect.Width); c != 0 {
-		return c
-	}
-	if c := cmpInt(na.Anchor.FixedRect.Height, nb.Anchor.FixedRect.Height); c != 0 {
-		return c
-	}
-	if c := strings.Compare(na.Strategy.Type, nb.Strategy.Type); c != 0 {
-		return c
-	}
-	if c := cmpInt(na.Strategy.Cols, nb.Strategy.Cols); c != 0 {
-		return c
-	}
-	if c := cmpInt(na.Strategy.Rows, nb.Strategy.Rows); c != 0 {
-		return c
-	}
-	if c := cmpInt(na.Strategy.Gap, nb.Strategy.Gap); c != 0 {
-		return c
-	}
-	if c := strings.Compare(na.Strategy.WrapMode, nb.Strategy.WrapMode); c != 0 {
-		return c
-	}
-	if c := cmpInt(na.Strategy.TileWidth, nb.Strategy.TileWidth); c != 0 {
-		return c
-	}
-	if c := cmpInt(na.Strategy.TileHeight, nb.Strategy.TileHeight); c != 0 {
-		return c
-	}
-	if c := cmpInt(na.Strategy.OffsetX, nb.Strategy.OffsetX); c != 0 {
-		return c
-	}
-	if c := cmpInt(na.Strategy.OffsetY, nb.Strategy.OffsetY); c != 0 {
-		return c
-	}
-	return strings.Compare(na.Name, nb.Name)
+	return strings.Compare(CanonicalZoneRuleString(a), CanonicalZoneRuleString(b))
 }
 
-// DeriveZoneKey generates the runtime zoneKey ("dz-<16 hex>") from the canonical representative rule.
 func DeriveZoneKey(r ZoneRule) string {
 	sum := sha256.Sum256([]byte(CanonicalZoneRuleString(r)))
 	return "dz-" + hex.EncodeToString(sum[:8])
 }
 
-// DefaultDisplayNameForRule returns explicit Name if set, or a readable Chinese label for unnamed zones.
 func DefaultDisplayNameForRule(r ZoneRule) string {
 	nr := NormalizeZoneRule(r)
 	if nr.Name != "" {
@@ -809,14 +897,15 @@ func DefaultDisplayNameForRule(r ZoneRule) string {
 	var prefix string
 	switch nr.Anchor.Type {
 	case "monitorArea":
+		ma := nr.Anchor.MonitorArea
 		area := ""
-		switch nr.Anchor.AreaPreset {
+		switch ma.AreaPreset {
 		case "leftHalf":
 			area = "左半"
 		case "rightHalf":
 			area = "右半"
 		}
-		prefix = fmt.Sprintf("屏%d%s", nr.Anchor.DisplayIndex+1, area)
+		prefix = fmt.Sprintf("屏%d%s", ma.Display.FallbackIndex+1, area)
 	case "fixedRect":
 		prefix = "固定"
 	case "followActive":
@@ -826,7 +915,7 @@ func DefaultDisplayNameForRule(r ZoneRule) string {
 	var strat string
 	switch nr.Strategy.Type {
 	case "grid":
-		strat = fmt.Sprintf("网格 %d×%d", nr.Strategy.Cols, nr.Strategy.Rows)
+		strat = fmt.Sprintf("网格 %d×%d", nr.Strategy.Grid.Cols, nr.Strategy.Grid.Rows)
 	case "tile":
 		if nr.Anchor.Type == "fixedRect" {
 			strat = "平铺"
@@ -841,7 +930,7 @@ func DefaultDisplayNameForRule(r ZoneRule) string {
 		strat = "自由坐标"
 	}
 
-	if prefix == "固定" && strat == "平铺" {
+	if prefix == "固定" && strat == "平铺" && nr.Anchor.FixedRect != nil {
 		return fmt.Sprintf("固定平铺 (%d,%d)", nr.Anchor.FixedRect.Left, nr.Anchor.FixedRect.Top)
 	}
 	if prefix == "固定" {
@@ -907,7 +996,8 @@ func nextCloneID(prefix string) string {
 	return fmt.Sprintf("%s-%d-%d", prefix, time.Now().UnixMilli()%100000000, seq)
 }
 
-// ClonePresetWithNewIDs deep-copies a Preset with fresh unique IDs and deduplicates Name against existingNames.
+// ClonePresetWithNewIDs deep-copies a Preset with fresh unique IDs, deduplicating Name against existingNames.
+// Strips carrier.Ext["hub"] so copied presets do not leak source profile Hub zone overrides.
 func ClonePresetWithNewIDs(src Preset, existingNames map[string]bool) Preset {
 	baseName := strings.TrimSpace(src.Name)
 	if baseName == "" {
@@ -924,51 +1014,54 @@ func ClonePresetWithNewIDs(src Preset, existingNames map[string]bool) Preset {
 		name = cand
 	}
 
-	var locked *Rect
-	if IsValidBounds(src.LockedAnchorBounds) {
-		r := NormalizeRect(*src.LockedAnchorBounds)
-		locked = &r
-	}
-	anchorMode := "followActive"
-	if src.AnchorMode == "lockedBounds" && locked != nil {
-		anchorMode = "lockedBounds"
-	}
-
-	indSlots := make([]Slot, 0, len(src.IndependentSlots))
-	for _, s := range src.IndependentSlots {
-		sel := s.IsSelected()
-		indSlots = append(indSlots, Slot{
-			ID:       nextCloneID("slot"),
-			Name:     s.Name,
-			URL:      s.URL,
-			Selected: &sel,
-		})
-	}
-
-	groups := make([]Group, 0, len(src.Groups))
-	for _, g := range src.Groups {
-		gSlots := make([]Slot, 0, len(g.Slots))
-		for _, gs := range g.Slots {
-			gSlots = append(gSlots, Slot{
-				ID:   nextCloneID("gslot"),
-				Name: gs.Name,
-				URL:  gs.URL,
+	carriers := make([]Carrier, 0, len(src.Carriers))
+	for _, c := range src.Carriers {
+		tabs := make([]TabSlot, 0, len(c.Tabs))
+		for _, tab := range c.Tabs {
+			tabs = append(tabs, TabSlot{
+				ID:   nextCloneID("tab"),
+				Name: tab.Name,
+				URL:  tab.URL,
 			})
 		}
-		groups = append(groups, Group{
-			ID:       nextCloneID("grp"),
-			Name:     g.Name,
-			Selected: g.Selected,
-			Slots:    gSlots,
+		ext := cloneExtMap(c.Ext)
+		if ext != nil {
+			delete(ext, HubExtNamespace)
+			if len(ext) == 0 {
+				ext = nil
+			}
+		}
+		carriers = append(carriers, Carrier{
+			ID:       nextCloneID("car"),
+			Name:     c.Name,
+			Selected: c.Selected,
+			Tabs:     tabs,
+			Ext:      ext,
 		})
+	}
+
+	defRule := src.DefaultRule
+	if defRule.Anchor.Type == "" && defRule.Strategy.Type == "" {
+		defRule = DefaultPresetRule()
+	} else {
+		defRule = NormalizeZoneRule(defRule)
 	}
 
 	return Preset{
-		ID:                 nextCloneID("preset"),
-		Name:               name,
-		AnchorMode:         anchorMode,
-		LockedAnchorBounds: locked,
-		IndependentSlots:   indSlots,
-		Groups:             groups,
+		ID:          nextCloneID("preset"),
+		Name:        name,
+		DefaultRule: defRule,
+		Carriers:    carriers,
 	}
+}
+
+// CloneWorkspaceStrippingHubMeta normalizes src and removes all carrier.Ext["hub"] overrides/ranks.
+func CloneWorkspaceStrippingHubMeta(src Workspace) Workspace {
+	out := NormalizeWorkspace(src)
+	for pIdx := range out.Presets {
+		for cIdx := range out.Presets[pIdx].Carriers {
+			out.Presets[pIdx].Carriers[cIdx].SetHubMeta(nil)
+		}
+	}
+	return out
 }

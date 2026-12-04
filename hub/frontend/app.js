@@ -1,12 +1,41 @@
+function readHubPref(key, fallback) {
+  try {
+    if (typeof localStorage !== 'undefined' && typeof localStorage.getItem === 'function') {
+      const val = localStorage.getItem(key);
+      if (val !== null) return val;
+    }
+  } catch {
+    // Ignore storage access failures
+  }
+  return fallback;
+}
+
+function writeHubPref(key, value) {
+  try {
+    if (typeof localStorage !== 'undefined' && typeof localStorage.setItem === 'function') {
+      localStorage.setItem(key, value);
+    }
+  } catch {
+    // Ignore storage access failures
+  }
+}
+
 const state = {
   view: null,
   selectedDisplayIndex: 0,
   expandedZoneId: null,
   collapsedZoneIds: new Set(),
   highlightProfileUid: null,
-  zoneViewMode: localStorage.getItem('hub_zone_view_mode') === 'list' ? 'list' : 'grid',
+  zoneViewMode: readHubPref('hub_zone_view_mode', 'grid') === 'list' ? 'list' : 'grid',
   drawerProfileUid: null,
   showBatchBox: false,
+  batchMode: readHubPref('hub_batch_mode', 'plain') === 'template' ? 'template' : 'plain',
+  batchSelectedTemplateId: readHubPref('hub_batch_tpl_id', ''),
+  batchWriteMode: 'replace',
+  batchTrimExtras: false,
+  showTemplateManager: false,
+  batchTarget: 'independent',
+  lastDeletedTemplate: null,
   showCopyPanel: false,
   showIOPanel: false,
   importedBundleEntries: [],
@@ -19,6 +48,7 @@ const state = {
 
 const els = {
   onlineSummaryPill: document.getElementById('onlineSummaryPill'),
+  btnExportDiagnostics: document.getElementById('btnExportDiagnostics'),
   btnExportAllZip: document.getElementById('btnExportAllZip'),
   btnCaptureDesktop: document.getElementById('btnCaptureDesktop'),
   btnAddZone: document.getElementById('btnAddZone'),
@@ -26,6 +56,7 @@ const els = {
   btnViewGrid: document.getElementById('btnViewGrid'),
   btnViewList: document.getElementById('btnViewList'),
   toastBanner: document.getElementById('toastBanner'),
+  pairBanner: document.getElementById('pairBanner'),
 
   profilesList: document.getElementById('profilesList'),
   zonesList: document.getElementById('zonesList'),
@@ -35,6 +66,7 @@ const els = {
   previewMeta: document.getElementById('previewMeta'),
   optWinBorderComp: document.getElementById('optWinBorderComp'),
   optMinimizeUnselected: document.getElementById('optMinimizeUnselected'),
+  btnClearPairedTokens: document.getElementById('btnClearPairedTokens'),
   btnExecuteAll: document.getElementById('btnExecuteAll'),
   btnAlignAll: document.getElementById('btnAlignAll'),
   btnMergeAll: document.getElementById('btnMergeAll'),
@@ -79,14 +111,38 @@ const els = {
   btnDrawerBatch: document.getElementById('btnDrawerBatch'),
   btnDrawerAddInd: document.getElementById('btnDrawerAddInd'),
   drawerBatchBox: document.getElementById('drawerBatchBox'),
+  btnBatchCloseTop: document.getElementById('btnBatchCloseTop'),
+  btnBatchModePlain: document.getElementById('btnBatchModePlain'),
+  btnBatchModeTemplate: document.getElementById('btnBatchModeTemplate'),
+  batchTemplateSection: document.getElementById('batchTemplateSection'),
   batchTemplateSelect: document.getElementById('batchTemplateSelect'),
+  batchTemplateSummary: document.getElementById('batchTemplateSummary'),
+  btnToggleTemplateMgr: document.getElementById('btnToggleTemplateMgr'),
+  batchTemplateManager: document.getElementById('batchTemplateManager'),
+  batchTemplateEditorFields: document.getElementById('batchTemplateEditorFields'),
+  batchTemplateEmptyHint: document.getElementById('batchTemplateEmptyHint'),
   batchTemplateName: document.getElementById('batchTemplateName'),
   batchTemplatePattern: document.getElementById('batchTemplatePattern'),
+  batchTemplateNote: document.getElementById('batchTemplateNote'),
+  batchTemplateSaveState: document.getElementById('batchTemplateSaveState'),
+  batchTemplateUndoBar: document.getElementById('batchTemplateUndoBar'),
+  batchTemplateUndoText: document.getElementById('batchTemplateUndoText'),
+  btnUndoDeleteTemplate: document.getElementById('btnUndoDeleteTemplate'),
+  btnInsertTplId: document.getElementById('btnInsertTplId'),
+  batchTemplateLiveTest: document.getElementById('batchTemplateLiveTest'),
   btnNewTemplate: document.getElementById('btnNewTemplate'),
+  btnDeleteTemplate: document.getElementById('btnDeleteTemplate'),
   btnBroadcastTemplates: document.getElementById('btnBroadcastTemplates'),
   batchTargetSelect: document.getElementById('batchTargetSelect'),
-  batchWriteMode: document.getElementById('batchWriteMode'),
+  btnBatchWriteReplace: document.getElementById('btnBatchWriteReplace'),
+  btnBatchWriteAppend: document.getElementById('btnBatchWriteAppend'),
+  batchInputCaption: document.getElementById('batchInputCaption'),
+  batchInputCount: document.getElementById('batchInputCount'),
+  btnBatchClear: document.getElementById('btnBatchClear'),
   batchInputText: document.getElementById('batchInputText'),
+  batchTrimRow: document.getElementById('batchTrimRow'),
+  batchTrimExtras: document.getElementById('batchTrimExtras'),
+  batchTrimHint: document.getElementById('batchTrimHint'),
   batchPreviewLine: document.getElementById('batchPreviewLine'),
   btnBatchCancel: document.getElementById('btnBatchCancel'),
   btnBatchApply: document.getElementById('btnBatchApply'),
@@ -106,6 +162,36 @@ function callHub(method, ...args) {
 
 function makeId(prefix) {
   return `${prefix}-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 6)}`;
+}
+
+const confirmArmTimers = new WeakMap();
+
+function resetDangerArm(btn) {
+  if (!btn || btn.dataset.confirmArmed !== '1') return;
+  const timer = confirmArmTimers.get(btn);
+  if (timer) {
+    clearTimeout(timer);
+    confirmArmTimers.delete(btn);
+  }
+  btn.textContent = btn.dataset.confirmOrigText || btn.textContent;
+  btn.classList.remove('btn-danger');
+  delete btn.dataset.confirmArmed;
+  delete btn.dataset.confirmOrigText;
+}
+
+function confirmDangerClick(btn, confirmLabel) {
+  if (!btn) return true;
+  if (btn.dataset.confirmArmed === '1') {
+    resetDangerArm(btn);
+    return true;
+  }
+  btn.dataset.confirmArmed = '1';
+  btn.dataset.confirmOrigText = btn.textContent;
+  btn.textContent = confirmLabel;
+  btn.classList.add('btn-danger');
+  const timer = setTimeout(() => resetDangerArm(btn), 4000);
+  confirmArmTimers.set(btn, timer);
+  return false;
 }
 
 function showToast(text, isError = false) {
@@ -165,31 +251,34 @@ function attachHandleDrag(card, handle, onDragStart) {
   });
 }
 
-function normalizeUrl(raw) {
-  const trimmed = String(raw ?? '').trim();
-  if (!trimmed || trimmed.startsWith('#')) return null;
-  if (/^[a-zA-Z][a-zA-Z0-9+.-]*:\/\//.test(trimmed) || trimmed.startsWith('about:')) return trimmed;
-  if (/^(localhost|\d{1,3}(\.\d{1,3}){3})(:\d+)?(\/|$)/i.test(trimmed)) return `http://${trimmed}`;
-  return `https://${trimmed}`;
-}
+const {
+  normalizeUrl,
+  normCompareUrl,
+  labelForUrl,
+  expandBatchEntriesDetailed,
+  expandBatchEntries,
+  resolveBatchReplacementName,
+  isLegacyPlainTemplate,
+  getEditableTemplates
+} = globalThis.TilerUrlBatch;
 
-function normCompareUrl(url) {
-  const trimmed = String(url ?? '').trim();
-  if (!trimmed) return '';
-  try {
-    const u = new URL(trimmed);
-    const proto = u.protocol.toLowerCase();
-    const host = u.hostname.toLowerCase();
-    let port = u.port;
-    if ((proto === 'http:' && port === '80') || (proto === 'https:' && port === '443')) {
-      port = '';
+function el(tag, props, ...children) {
+  const node = document.createElement(tag);
+  if (props) {
+    for (const [k, v] of Object.entries(props)) {
+      if (v == null || v === false) continue;
+      if (k === 'dataset' && typeof v === 'object') Object.assign(node.dataset, v);
+      else if (k === 'style' && typeof v === 'object') Object.assign(node.style, v);
+      else if (k.startsWith('on') && typeof v === 'function') node.addEventListener(k.slice(2).toLowerCase(), v);
+      else if (k in node) node[k] = v;
+      else node.setAttribute(k, String(v));
     }
-    const portPart = port ? `:${port}` : '';
-    const cleanPath = u.pathname.replace(/\/+$/, '') || '/';
-    return `${proto}//${host}${portPart}${cleanPath}${u.search}${u.hash}`;
-  } catch {
-    return trimmed.replace(/\/+$/, '');
   }
+  for (const child of children.flat()) {
+    if (child == null || child === false) continue;
+    node.appendChild(typeof child === 'string' || typeof child === 'number' ? document.createTextNode(String(child)) : child);
+  }
+  return node;
 }
 
 function formatCompactUrl(rawUrl) {
@@ -221,55 +310,6 @@ async function runBusyAction(btn, fn) {
   }
 }
 
-function labelForUrl(url) {
-  try {
-    return new URL(url).hostname || url;
-  } catch {
-    return url;
-  }
-}
-
-function expandBatchEntries(rawText, templatePattern = '') {
-  const lines = String(rawText ?? '').split(/\r?\n/);
-  const trimmedTemplate = String(templatePattern ?? '').trim();
-  const normalizedTemplate = trimmedTemplate ? normalizeUrl(trimmedTemplate) : '';
-  const results = [];
-
-  for (const rawLine of lines) {
-    const line = rawLine.trim();
-    if (!line || line.startsWith('#')) continue;
-    let name = '';
-    let token = line;
-    const tabIdx = line.indexOf('\t');
-    if (tabIdx !== -1) {
-      const l = line.slice(0, tabIdx).trim();
-      const r = line.slice(tabIdx + 1).trim();
-      if (l && r) { name = l; token = r; }
-    } else if (!line.includes('://')) {
-      const parts = line.split(/[,，]/).map((s) => s.trim()).filter(Boolean);
-      if (parts.length === 2) { name = parts[0]; token = parts[1]; }
-    }
-    if (!token) continue;
-    const hasScheme = /^[a-zA-Z][a-zA-Z0-9+.-]*:\/\//.test(token) || token.startsWith('about:');
-    let url;
-    let usedTemplate = false;
-    if (hasScheme) {
-      url = token;
-    } else if (normalizedTemplate) {
-      usedTemplate = true;
-      url = /\{id\}/i.test(normalizedTemplate)
-        ? normalizedTemplate.replace(/\{id\}/gi, token)
-        : normalizedTemplate + token;
-    } else {
-      url = normalizeUrl(token);
-    }
-    if (!url) continue;
-    if (!name) name = usedTemplate && !hasScheme ? token : labelForUrl(url);
-    results.push({ name, url });
-  }
-  return results;
-}
-
 function isEditingDrawerInput() {
   const active = document.activeElement;
   if (!active || !els.profileDrawer.contains(active)) return false;
@@ -280,6 +320,12 @@ function isEditingZoneInput() {
   const active = document.activeElement;
   if (!active || !els.zonesList.contains(active)) return false;
   return active.tagName === 'INPUT' || active.tagName === 'SELECT';
+}
+
+function isEditingProfileInput() {
+  const active = document.activeElement;
+  if (!active || !els.profilesList.contains(active)) return false;
+  return active.tagName === 'INPUT';
 }
 
 function getDrawerProfile() {
@@ -306,30 +352,39 @@ function isSlotDirty(profile, slot) {
   return normCompareUrl(target) !== normCompareUrl(b.lastAppliedUrl || '');
 }
 
-function formatZoneRuleSummary(zone) {
-  const a = zone.anchor;
-  const s = zone.strategy;
+function formatZoneRuleSummary(zone, displayIndex = null) {
+  const a = zone.anchor || { type: 'monitorArea' };
+  const s = zone.strategy || { type: 'grid' };
+  const dispIdx = Number.isInteger(displayIndex) && displayIndex >= 0
+    ? displayIndex
+    : (a.monitorArea?.display?.fallbackIndex || 0);
   if (s.type === 'freeform') {
-    return `屏${(a.displayIndex || 0) + 1} · 自由坐标`;
+    return `屏${dispIdx + 1} · 自由坐标`;
   }
   let anchorText = '';
   if (a.type === 'monitorArea') {
     const areaMap = { full: '整屏', leftHalf: '左半屏', rightHalf: '右半屏' };
-    anchorText = `屏${(a.displayIndex || 0) + 1}${areaMap[a.areaPreset] || '整屏'}`;
-  } else if (a.type === 'fixedRect') {
+    anchorText = `屏${dispIdx + 1}${areaMap[a.monitorArea?.areaPreset] || '整屏'}`;
+  } else if (a.type === 'fixedRect' && a.fixedRect) {
     anchorText = `固定(${a.fixedRect.left},${a.fixedRect.top} ${a.fixedRect.width}×${a.fixedRect.height})`;
   } else {
     anchorText = '跟随活跃窗';
   }
 
-  const stratMap = {
-    grid: `网格 ${s.cols}×${s.rows}`,
-    tile: '左对齐平铺',
-    cascade: `阶梯叠放 +${s.offsetX}px`,
-    stack: '同位叠放',
-    freeform: '自由坐标'
-  };
-  return `${anchorText} · ${stratMap[s.type] || s.type}`;
+  let stratText = s.type;
+  if (s.type === 'grid') {
+    stratText = `网格 ${s.grid?.cols || 3}×${s.grid?.rows || 2}`;
+  } else if (s.type === 'tile') {
+    const extras = [];
+    if (s.tile?.breakByProfile) extras.push('按号换行');
+    if (s.tile?.maxPerRow > 0) extras.push(`每行≤${s.tile.maxPerRow}`);
+    stratText = extras.length > 0 ? `平铺(${extras.join('·')})` : '左对齐平铺';
+  } else if (s.type === 'cascade') {
+    stratText = `阶梯叠放 +${s.cascade?.offsetX || 28}px`;
+  } else if (s.type === 'stack') {
+    stratText = '同位叠放';
+  }
+  return `${anchorText} · ${stratText}`;
 }
 
 function applyIncomingView(view, preserveEditing = false) {
@@ -341,8 +396,11 @@ function applyIncomingView(view, preserveEditing = false) {
     showToast('当前编辑的 Profile 已离线', true);
   }
   renderHeader();
-  if (!preserveEditing || !isEditingZoneInput()) {
+  renderPairBanner();
+  if (!preserveEditing || !isEditingProfileInput()) {
     renderProfiles();
+  }
+  if (!preserveEditing || !isEditingZoneInput()) {
     renderZones();
   }
   renderPreview();
@@ -359,6 +417,139 @@ function renderHeader() {
     (state.view?.unassignedUnits?.length || 0);
 
   els.onlineSummaryPill.textContent = `在线 ${activeCount} 个号 · ${unitCount} 个窗口`;
+}
+
+function renderPairBanner() {
+  if (!els.pairBanner) return;
+  const pending = state.view?.pendingPairs || [];
+  const openUntil = Number(state.view?.pairOpenUntil || 0);
+  const openLeftSec = openUntil > Date.now() ? Math.ceil((openUntil - Date.now()) / 1000) : 0;
+
+  if (pending.length === 0 && openLeftSec <= 0) {
+    els.pairBanner.classList.add('hidden');
+    els.pairBanner.innerHTML = '';
+    return;
+  }
+
+  els.pairBanner.classList.remove('hidden');
+  els.pairBanner.innerHTML = '';
+
+  if (pending.length > 0) {
+    const repairCount = pending.filter((item) => Boolean(item.alreadyPaired)).length;
+    const titleText =
+      repairCount === 0
+        ? (pending.length === 1 ? '新浏览器请求接入' : `${pending.length} 个新浏览器请求接入`)
+        : repairCount === pending.length
+          ? (pending.length === 1 ? '浏览器请求重新配对' : `${pending.length} 个浏览器请求重新配对`)
+          : `${pending.length} 个浏览器请求接入 / 重配`;
+
+    const hiddenHasRepair = pending.slice(3).some((item) => Boolean(item.alreadyPaired));
+    const chips = el(
+      'div',
+      { className: 'pair-banner-chips' },
+      pending.slice(0, 3).map((item) =>
+        el(
+          'span',
+          {
+            className: item.alreadyPaired ? 'pair-chip is-repair' : 'pair-chip',
+            title: item.alreadyPaired ? '该 Profile 已配对过，允许接入将覆盖旧凭据' : undefined
+          },
+          item.alias || item.uid.slice(-6),
+          item.alreadyPaired && el('span', { className: 'pair-chip-tag' }, '重配')
+        )
+      ),
+      pending.length > 3 &&
+        el(
+          'span',
+          {
+            className: hiddenHasRepair ? 'pair-chip is-repair' : 'pair-chip',
+            title: hiddenHasRepair ? '折叠项中包含已配对 Profile 的重新配对请求，允许接入将覆盖旧凭据' : undefined
+          },
+          hiddenHasRepair ? `+${pending.length - 3}（含重配）` : `+${pending.length - 3}`
+        )
+    );
+
+    const actions = el(
+      'div',
+      { className: 'pair-card-actions' },
+      el(
+        'button',
+        {
+          type: 'button',
+          className: 'btn btn-primary btn-xs',
+          onClick: async () => {
+            try {
+              applyIncomingView(await callHub('ApproveAllPendingPairs'));
+              showToast(pending.length === 1 ? '已允许该浏览器接入并记住凭据' : `已允许 ${pending.length} 个浏览器接入`);
+            } catch (err) {
+              showToast(err?.message || String(err), true);
+            }
+          }
+        },
+        pending.length === 1 ? '允许接入' : `全部允许 (${pending.length})`
+      ),
+      el(
+        'button',
+        {
+          type: 'button',
+          className: 'btn btn-primary-soft btn-xs',
+          title: '允许当前新号请求，并在接下来 5 分钟内自动放行新打开的浏览器 Profile',
+          onClick: async () => {
+            try {
+              applyIncomingView(await callHub('SetPairOpenWindow', 300));
+              showToast('已开放 5 分钟自动接入窗口');
+            } catch (err) {
+              showToast(err?.message || String(err), true);
+            }
+          }
+        },
+        '开放 5 分钟'
+      ),
+      el(
+        'button',
+        {
+          type: 'button',
+          className: 'btn btn-subtle btn-xs btn-danger-hover',
+          onClick: async () => {
+            try {
+              applyIncomingView(await callHub('RejectAllPendingPairs'));
+            } catch (err) {
+              showToast(err?.message || String(err), true);
+            }
+          }
+        },
+        '拒绝'
+      )
+    );
+
+    els.pairBanner.append(el('div', { className: 'pair-card-head' }, titleText), chips, actions);
+  } else {
+    const mins = Math.max(1, Math.ceil(openLeftSec / 60));
+    els.pairBanner.append(
+      el('div', { className: 'pair-card-head' }, `自动接入已开启（约 ${mins} 分钟）`),
+      el('div', { className: 'pair-card-sub' }, '期间新打开的浏览器将自动签发凭据并连入'),
+      el(
+        'div',
+        { className: 'pair-card-actions' },
+        el(
+          'button',
+          {
+            type: 'button',
+            className: 'btn btn-subtle btn-xs',
+            onClick: async () => {
+              try {
+                applyIncomingView(await callHub('SetPairOpenWindow', 0));
+                showToast('已关闭自动接入窗口');
+              } catch (err) {
+                showToast(err?.message || String(err), true);
+              }
+            }
+          },
+          '立即关闭'
+        )
+      )
+    );
+  }
 }
 
 function renderProfiles() {
@@ -484,8 +675,7 @@ function renderProfiles() {
 
     const preset = getActivePreset(p);
     const unitCount =
-      (preset?.independentSlots?.length || 0) +
-      (preset?.groups || []).filter((g) => (g.slots?.length || 0) > 0).length;
+      (preset?.carriers || []).filter((c) => (c.tabs?.length || 0) > 0).length;
 
     let statusPill;
     if (isDisconnected) {
@@ -569,7 +759,7 @@ function renderProfiles() {
   }
 }
 
-function buildZoneSettingsPanel(zone, displays, unitCount = 0) {
+function buildZoneSettingsPanel(zone, displays, unitCount = 0, displayIndex = null) {
   const panel = document.createElement('div');
   panel.className = 'zone-settings-panel';
 
@@ -591,8 +781,9 @@ function buildZoneSettingsPanel(zone, displays, unitCount = 0) {
         state.view = view;
         renderPreview();
         const activeKey = res?.activeZoneKey || zone.id;
+        const matchedZP = (view.zoneProjections || []).find((item) => item.zone?.id === activeKey);
         const cardHeaderPill = document.querySelector(`[data-zone-pill="${activeKey}"]`);
-        if (cardHeaderPill) cardHeaderPill.textContent = formatZoneRuleSummary(draft);
+        if (cardHeaderPill) cardHeaderPill.textContent = formatZoneRuleSummary(draft, matchedZP?.displayIndex ?? displayIndex);
         const cardHeaderName = document.querySelector(`[data-zone-name="${activeKey}"]`);
         if (cardHeaderName) cardHeaderName.textContent = draft.name || zone.displayName || zone.name;
       }
@@ -635,8 +826,42 @@ function buildZoneSettingsPanel(zone, displays, unitCount = 0) {
     <option value="followActive">跟随最后活跃窗口</option>
   `;
   anchorSel.value = draft.anchor.type;
+  const ensureAnchorShape = () => {
+    if (draft.anchor.type === 'monitorArea') {
+      if (!draft.anchor.monitorArea) {
+        const d0 = displays[0];
+        draft.anchor.monitorArea = {
+          display: d0
+            ? { primary: Boolean(d0.primary), label: d0.label || '', width: d0.workArea?.width || 0, height: d0.workArea?.height || 0, fallbackIndex: 0 }
+            : { fallbackIndex: 0 },
+          areaPreset: 'full'
+        };
+      }
+      delete draft.anchor.fixedRect;
+    } else if (draft.anchor.type === 'fixedRect') {
+      if (!draft.anchor.fixedRect) {
+        draft.anchor.fixedRect = { left: 0, top: 0, width: 640, height: 520 };
+      }
+      delete draft.anchor.monitorArea;
+    } else {
+      delete draft.anchor.monitorArea;
+      delete draft.anchor.fixedRect;
+    }
+  };
+  const ensureStrategyShape = () => {
+    if (draft.strategy.type === 'grid' && !draft.strategy.grid) {
+      draft.strategy.grid = { cols: 3, rows: 2, gap: 0 };
+    } else if (draft.strategy.type === 'tile' && !draft.strategy.tile) {
+      draft.strategy.tile = { gap: 0, wrapMode: 'anchor' };
+    } else if (draft.strategy.type === 'cascade' && !draft.strategy.cascade) {
+      draft.strategy.cascade = { offsetX: 28, offsetY: 28 };
+    }
+  };
+  ensureAnchorShape();
+  ensureStrategyShape();
   anchorSel.addEventListener('change', () => {
     draft.anchor.type = anchorSel.value;
+    ensureAnchorShape();
     saveDraft(true);
   });
   fAnchor.appendChild(anchorSel);
@@ -660,6 +885,7 @@ function buildZoneSettingsPanel(zone, displays, unitCount = 0) {
   stratSel.value = draft.strategy.type;
   stratSel.addEventListener('change', () => {
     draft.strategy.type = stratSel.value;
+    ensureStrategyShape();
     saveDraft(true);
   });
   fStrat.appendChild(stratSel);
@@ -677,6 +903,7 @@ function buildZoneSettingsPanel(zone, displays, unitCount = 0) {
     ? '移除未使用的草稿区'
     : '将此区窗口移入「不参与排版」（会同步取消单扩展勾选，但保留原区规则与自由坐标）';
   delBtn.addEventListener('click', async () => {
+    if (!isDraft && !confirmDangerClick(delBtn, '确认移出？')) return;
     try {
       const view = await callHub('DeleteZone', zone.id);
       if (state.expandedZoneId === zone.id) state.expandedZoneId = null;
@@ -690,53 +917,57 @@ function buildZoneSettingsPanel(zone, displays, unitCount = 0) {
   topGrid.append(fName, fAnchor, fStrat, fDel);
   panel.appendChild(topGrid);
 
-  // Anchor Sub-controls
+  const buildDisplayRef = (idx) => {
+    const d = displays[idx];
+    if (!d) return { fallbackIndex: Math.max(0, idx) };
+    return {
+      primary: Boolean(d.primary),
+      label: d.label || '',
+      width: d.bounds?.width || d.workArea?.width || 0,
+      height: d.bounds?.height || d.workArea?.height || 0,
+      fallbackIndex: idx
+    };
+  };
+
+  // Anchor Sub-controls (v3 nested monitorArea / fixedRect)
   const anchorRow = document.createElement('div');
   anchorRow.className = 'zone-inline-row';
-  if (draft.strategy.type === 'freeform') {
+  if (draft.strategy.type === 'freeform' || draft.anchor.type === 'monitorArea') {
+    const curDispIdx = Number.isInteger(displayIndex) && displayIndex >= 0 && displayIndex < displays.length
+      ? displayIndex
+      : (draft.anchor.monitorArea?.display?.fallbackIndex || 0);
     const dispSel = document.createElement('select');
     dispSel.className = 'select-control';
     displays.forEach((d, idx) => {
       const opt = document.createElement('option');
       opt.value = String(idx);
       opt.textContent = d.label;
-      if (idx === draft.anchor.displayIndex) opt.selected = true;
+      if (idx === curDispIdx) opt.selected = true;
       dispSel.appendChild(opt);
     });
     dispSel.addEventListener('change', () => {
-      draft.anchor.displayIndex = Number(dispSel.value) || 0;
+      const idx = Number(dispSel.value) || 0;
+      if (!draft.anchor.monitorArea) draft.anchor.monitorArea = { display: buildDisplayRef(idx), areaPreset: 'full' };
+      else draft.anchor.monitorArea.display = buildDisplayRef(idx);
       saveDraft(true);
     });
-    anchorRow.append('目标显示器', dispSel);
-  } else if (draft.anchor.type === 'monitorArea') {
-    const dispSel = document.createElement('select');
-    dispSel.className = 'select-control';
-    displays.forEach((d, idx) => {
-      const opt = document.createElement('option');
-      opt.value = String(idx);
-      opt.textContent = d.label;
-      if (idx === draft.anchor.displayIndex) opt.selected = true;
-      dispSel.appendChild(opt);
-    });
-    dispSel.addEventListener('change', () => {
-      draft.anchor.displayIndex = Number(dispSel.value) || 0;
-      saveDraft(true);
-    });
-
-    const areaSel = document.createElement('select');
-    areaSel.className = 'select-control';
-    areaSel.innerHTML = `
-      <option value="full">整屏</option>
-      <option value="leftHalf">左半屏</option>
-      <option value="rightHalf">右半屏</option>
-    `;
-    areaSel.value = draft.anchor.areaPreset;
-    areaSel.addEventListener('change', () => {
-      draft.anchor.areaPreset = areaSel.value;
-      saveDraft(true);
-    });
-
-    anchorRow.append(dispSel, areaSel);
+    if (draft.strategy.type === 'freeform') {
+      anchorRow.append('目标显示器', dispSel);
+    } else {
+      const areaSel = document.createElement('select');
+      areaSel.className = 'select-control';
+      areaSel.innerHTML = `
+        <option value="full">整屏</option>
+        <option value="leftHalf">左半屏</option>
+        <option value="rightHalf">右半屏</option>
+      `;
+      areaSel.value = draft.anchor.monitorArea?.areaPreset || 'full';
+      areaSel.addEventListener('change', () => {
+        draft.anchor.monitorArea.areaPreset = areaSel.value;
+        saveDraft(true);
+      });
+      anchorRow.append(dispSel, areaSel);
+    }
   } else if (draft.anchor.type === 'fixedRect') {
     const mkNum = (lbl, val, minVal, setter) => {
       const wrap = document.createElement('label');
@@ -779,111 +1010,86 @@ function buildZoneSettingsPanel(zone, displays, unitCount = 0) {
   }
   if (anchorRow.childNodes.length > 0) panel.appendChild(anchorRow);
 
-  // Strategy Sub-controls
+  // Strategy Sub-controls (v3 nested grid / tile / cascade)
   const stratRow = document.createElement('div');
   stratRow.className = 'zone-inline-row';
   if (draft.strategy.type === 'grid') {
+    const g = draft.strategy.grid;
     const colsIn = document.createElement('input');
-    colsIn.type = 'number';
-    colsIn.min = '1';
-    colsIn.max = '12';
+    colsIn.type = 'number'; colsIn.min = '1'; colsIn.max = '12';
     colsIn.className = 'input-control input-num';
-    colsIn.value = String(draft.strategy.cols);
-    colsIn.addEventListener('change', () => {
-      draft.strategy.cols = Math.max(1, Math.min(12, Number(colsIn.value) || 3));
-      saveDraft(true);
-    });
+    colsIn.value = String(g.cols);
+    colsIn.addEventListener('change', () => { g.cols = Math.max(1, Math.min(12, Number(colsIn.value) || 3)); saveDraft(true); });
 
     const rowsIn = document.createElement('input');
-    rowsIn.type = 'number';
-    rowsIn.min = '1';
-    rowsIn.max = '12';
+    rowsIn.type = 'number'; rowsIn.min = '1'; rowsIn.max = '12';
     rowsIn.className = 'input-control input-num';
-    rowsIn.value = String(draft.strategy.rows);
-    rowsIn.addEventListener('change', () => {
-      draft.strategy.rows = Math.max(1, Math.min(12, Number(rowsIn.value) || 2));
-      saveDraft(true);
-    });
+    rowsIn.value = String(g.rows);
+    rowsIn.addEventListener('change', () => { g.rows = Math.max(1, Math.min(12, Number(rowsIn.value) || 2)); saveDraft(true); });
 
     const gapIn = document.createElement('input');
-    gapIn.type = 'number';
-    gapIn.min = '-20';
-    gapIn.max = '60';
+    gapIn.type = 'number'; gapIn.min = '-20'; gapIn.max = '60';
     gapIn.className = 'input-control input-num';
-    gapIn.value = String(draft.strategy.gap);
-    gapIn.addEventListener('change', () => {
-      draft.strategy.gap = Number(gapIn.value) || 0;
-      saveDraft(true);
-    });
+    gapIn.value = String(g.gap);
+    gapIn.addEventListener('change', () => { g.gap = Number(gapIn.value) || 0; saveDraft(true); });
 
     stratRow.append('列数', colsIn, '行数', rowsIn, '间距(px)', gapIn);
   } else if (draft.strategy.type === 'tile') {
+    const t = draft.strategy.tile;
     const gapIn = document.createElement('input');
-    gapIn.type = 'number';
-    gapIn.className = 'input-control input-num';
-    gapIn.value = String(draft.strategy.gap);
-    gapIn.addEventListener('change', () => {
-      draft.strategy.gap = Number(gapIn.value) || 0;
-      saveDraft(true);
-    });
+    gapIn.type = 'number'; gapIn.className = 'input-control input-num';
+    gapIn.value = String(t.gap || 0);
+    gapIn.addEventListener('change', () => { t.gap = Number(gapIn.value) || 0; saveDraft(true); });
+
     const wrapSel = document.createElement('select');
     wrapSel.className = 'select-control';
     wrapSel.innerHTML = '<option value="anchor">换行对齐起点左缘</option><option value="screenLeft">换行贴工作区左缘</option>';
-    wrapSel.value = draft.strategy.wrapMode;
-    wrapSel.addEventListener('change', () => {
-      draft.strategy.wrapMode = wrapSel.value;
-      saveDraft(true);
-    });
+    wrapSel.value = t.wrapMode || 'anchor';
+    wrapSel.addEventListener('change', () => { t.wrapMode = wrapSel.value; saveDraft(true); });
+
+    const maxIn = document.createElement('input');
+    maxIn.type = 'number'; maxIn.min = '0'; maxIn.max = '24'; maxIn.placeholder = '自动';
+    maxIn.className = 'input-control input-num';
+    maxIn.value = t.maxPerRow > 0 ? String(t.maxPerRow) : '';
+    maxIn.addEventListener('change', () => { t.maxPerRow = Math.max(0, Math.min(24, Math.round(Number(maxIn.value) || 0))); saveDraft(true); });
+
+    const brkLbl = document.createElement('label');
+    brkLbl.className = 'zone-inline-row';
+    const brkChk = document.createElement('input');
+    brkChk.type = 'checkbox';
+    brkChk.checked = Boolean(t.breakByProfile);
+    brkChk.addEventListener('change', () => { t.breakByProfile = brkChk.checked; saveDraft(true); });
+    brkLbl.append(brkChk, '按号换行');
+
     if (draft.anchor.type === 'monitorArea') {
       const twIn = document.createElement('input');
-      twIn.type = 'number';
-      twIn.min = '200';
-      twIn.max = '3840';
-      twIn.placeholder = '654';
+      twIn.type = 'number'; twIn.min = '200'; twIn.max = '3840'; twIn.placeholder = '654';
       twIn.className = 'input-control input-num';
-      twIn.value = draft.strategy.tileWidth > 0 ? String(draft.strategy.tileWidth) : '';
-      twIn.addEventListener('change', () => {
-        const v = Number(twIn.value);
-        draft.strategy.tileWidth = v > 0 ? Math.max(200, Math.min(3840, Math.round(v))) : 0;
-        saveDraft(true);
-      });
+      twIn.value = t.width > 0 ? String(t.width) : '';
+      twIn.addEventListener('change', () => { const v = Number(twIn.value); t.width = v > 0 ? Math.max(200, Math.min(3840, Math.round(v))) : 0; saveDraft(true); });
+
       const thIn = document.createElement('input');
-      thIn.type = 'number';
-      thIn.min = '150';
-      thIn.max = '2160';
-      thIn.placeholder = '520';
+      thIn.type = 'number'; thIn.min = '150'; thIn.max = '2160'; thIn.placeholder = '520';
       thIn.className = 'input-control input-num';
-      thIn.value = draft.strategy.tileHeight > 0 ? String(draft.strategy.tileHeight) : '';
-      thIn.addEventListener('change', () => {
-        const v = Number(thIn.value);
-        draft.strategy.tileHeight = v > 0 ? Math.max(150, Math.min(2160, Math.round(v))) : 0;
-        saveDraft(true);
-      });
-      stratRow.append('间距(px)', gapIn, '单窗宽', twIn, '单窗高', thIn, wrapSel);
+      thIn.value = t.height > 0 ? String(t.height) : '';
+      thIn.addEventListener('change', () => { const v = Number(thIn.value); t.height = v > 0 ? Math.max(150, Math.min(2160, Math.round(v))) : 0; saveDraft(true); });
+
+      stratRow.append('间距', gapIn, '宽', twIn, '高', thIn, '每行≤', maxIn, brkLbl, wrapSel);
     } else {
-      stratRow.append('间距(px)', gapIn, wrapSel);
+      stratRow.append('间距', gapIn, '每行≤', maxIn, brkLbl, wrapSel);
     }
   } else if (draft.strategy.type === 'cascade') {
+    const c = draft.strategy.cascade;
     const dxIn = document.createElement('input');
-    dxIn.type = 'number';
-    dxIn.min = '8';
-    dxIn.max = '120';
+    dxIn.type = 'number'; dxIn.min = '8'; dxIn.max = '120';
     dxIn.className = 'input-control input-num';
-    dxIn.value = String(draft.strategy.offsetX);
-    dxIn.addEventListener('change', () => {
-      draft.strategy.offsetX = Math.max(8, Number(dxIn.value) || 28);
-      saveDraft(true);
-    });
+    dxIn.value = String(c.offsetX || 28);
+    dxIn.addEventListener('change', () => { c.offsetX = Math.max(8, Number(dxIn.value) || 28); saveDraft(true); });
     const dyIn = document.createElement('input');
-    dyIn.type = 'number';
-    dyIn.min = '8';
-    dyIn.max = '120';
+    dyIn.type = 'number'; dyIn.min = '8'; dyIn.max = '120';
     dyIn.className = 'input-control input-num';
-    dyIn.value = String(draft.strategy.offsetY);
-    dyIn.addEventListener('change', () => {
-      draft.strategy.offsetY = Math.max(8, Number(dyIn.value) || 28);
-      saveDraft(true);
-    });
+    dyIn.value = String(c.offsetY || 28);
+    dyIn.addEventListener('change', () => { c.offsetY = Math.max(8, Number(dyIn.value) || 28); saveDraft(true); });
     stratRow.append('横向步进(px)', dxIn, '纵向步进(px)', dyIn);
   } else if (draft.strategy.type === 'freeform') {
     const info = document.createElement('span');
@@ -896,7 +1102,8 @@ function buildZoneSettingsPanel(zone, displays, unitCount = 0) {
   return panel;
 }
 
-function bindUnitDropHandlers(el, unit, currentZoneId, currentZoneUnits, isGrid) {
+function bindUnitDropHandlers(el, unit, currentZoneId, isGrid) {
+  if (currentZoneId === 'none') return;
   el.addEventListener('dragover', (e) => {
     if (!state.dragUnit || state.dragUnit.unitId === unit.id) return;
     e.preventDefault();
@@ -919,13 +1126,8 @@ function bindUnitDropHandlers(el, unit, currentZoneId, currentZoneUnits, isGrid)
     clearAllDragStates();
     if (draggedId === unit.id) return;
 
-    const ids = currentZoneUnits.map((u) => u.id).filter((id) => id !== draggedId);
-    const targetIdx = ids.indexOf(unit.id);
-    const insertIdx = isBefore ? Math.max(0, targetIdx) : targetIdx + 1;
-    ids.splice(insertIdx, 0, draggedId);
-
     try {
-      const view = await callHub('ReorderZoneUnits', currentZoneId, ids);
+      const view = await callHub('ReorderZoneUnits', currentZoneId, draggedId, unit.id, isBefore);
       applyIncomingView(view);
     } catch (err) {
       showToast(err?.message || String(err), true);
@@ -951,7 +1153,7 @@ function createBoundPill(unit) {
   return boundPill;
 }
 
-function createZoneUnitGridCard(unit, idx, currentZoneId, currentZoneUnits) {
+function createZoneUnitGridCard(unit, idx, currentZoneId) {
   const card = document.createElement('div');
   const isEmphasized = Boolean(state.highlightProfileUid && unit.profileUid === state.highlightProfileUid);
   card.className = `zone-unit-card${isEmphasized ? ' is-emphasized' : ''}`;
@@ -971,7 +1173,7 @@ function createZoneUnitGridCard(unit, idx, currentZoneId, currentZoneUnits) {
     clearAllDragStates();
   });
 
-  bindUnitDropHandlers(card, unit, currentZoneId, currentZoneUnits, true);
+  bindUnitDropHandlers(card, unit, currentZoneId, true);
 
   const topRow = document.createElement('div');
   topRow.className = 'unit-card-top';
@@ -994,6 +1196,24 @@ function createZoneUnitGridCard(unit, idx, currentZoneId, currentZoneUnits) {
   actions.appendChild(createBoundPill(unit));
 
   if (currentZoneId !== 'none') {
+    if (unit.hasRuleOverride) {
+      const resetBtn = document.createElement('button');
+      resetBtn.type = 'button';
+      resetBtn.className = 'btn btn-subtle btn-card-mini';
+      resetBtn.textContent = '↺';
+      resetBtn.title = '恢复跟随单扩展默认规则（清空 Hub 覆写规则）';
+      resetBtn.addEventListener('click', async (e) => {
+        e.stopPropagation();
+        try {
+          const view = await callHub('ResetUnitRuleToDefault', unit.profileUid, unit.carrierId);
+          applyIncomingView(view);
+          showToast('已恢复跟随默认规则');
+        } catch (err) {
+          showToast(err?.message || String(err), true);
+        }
+      });
+      actions.appendChild(resetBtn);
+    }
     const outBtn = document.createElement('button');
     outBtn.type = 'button';
     outBtn.className = 'btn btn-subtle btn-card-mini btn-danger-hover';
@@ -1002,7 +1222,7 @@ function createZoneUnitGridCard(unit, idx, currentZoneId, currentZoneUnits) {
     outBtn.addEventListener('click', async (e) => {
       e.stopPropagation();
       try {
-        const view = await callHub('AssignUnitZone', unit.profileUid, unit.carrierKey, 'none');
+        const view = await callHub('AssignUnitZone', unit.profileUid, unit.carrierId, 'none');
         applyIncomingView(view);
       } catch (err) {
         showToast(err?.message || String(err), true);
@@ -1022,7 +1242,7 @@ function createZoneUnitGridCard(unit, idx, currentZoneId, currentZoneUnits) {
       inBtn.addEventListener('click', async (e) => {
         e.stopPropagation();
         try {
-          const view = await callHub('AssignUnitZone', unit.profileUid, unit.carrierKey, zones[0].id);
+          const view = await callHub('AssignUnitZone', unit.profileUid, unit.carrierId, zones[0].id);
           applyIncomingView(view);
         } catch (err) {
           showToast(err?.message || String(err), true);
@@ -1042,14 +1262,14 @@ function createZoneUnitGridCard(unit, idx, currentZoneId, currentZoneUnits) {
 
   const sub = document.createElement('div');
   sub.className = 'unit-card-sub';
-  sub.textContent = unit.kind === 'group' ? `${unit.tabCount}页 · ${unit.sub}` : formatCompactUrl(unit.sub);
+  sub.textContent = unit.tabCount > 1 ? `${unit.tabCount}页 · ${unit.sub}` : formatCompactUrl(unit.sub);
   sub.title = unit.sub || '';
 
   card.append(topRow, title, sub);
   return card;
 }
 
-function createZoneUnitRow(unit, currentZoneId, currentZoneUnits) {
+function createZoneUnitRow(unit, currentZoneId) {
   const row = document.createElement('div');
   const isEmphasized = Boolean(state.highlightProfileUid && unit.profileUid === state.highlightProfileUid);
   row.className = `zone-unit-row${isEmphasized ? ' is-emphasized' : ''}`;
@@ -1067,7 +1287,7 @@ function createZoneUnitRow(unit, currentZoneId, currentZoneUnits) {
     e.dataTransfer.setData('text/plain', unit.id);
   });
 
-  bindUnitDropHandlers(row, unit, currentZoneId, currentZoneUnits, false);
+  bindUnitDropHandlers(row, unit, currentZoneId, false);
 
   const profTag = document.createElement('span');
   profTag.className = 'unit-profile-tag';
@@ -1084,7 +1304,7 @@ function createZoneUnitRow(unit, currentZoneId, currentZoneUnits) {
   title.title = unit.title;
   const sub = document.createElement('span');
   sub.className = 'unit-sub';
-  const rawSub = unit.kind === 'group' ? `${unit.tabCount}页 · ${unit.sub}` : formatCompactUrl(unit.sub);
+  const rawSub = unit.tabCount > 1 ? `${unit.tabCount}页 · ${unit.sub}` : formatCompactUrl(unit.sub);
   sub.textContent = rawSub;
   sub.title = unit.sub || '';
   main.append(title, sub);
@@ -1092,6 +1312,23 @@ function createZoneUnitRow(unit, currentZoneId, currentZoneUnits) {
   row.append(handle, profTag, main, createBoundPill(unit));
 
   if (currentZoneId !== 'none') {
+    if (unit.hasRuleOverride) {
+      const resetBtn = document.createElement('button');
+      resetBtn.type = 'button';
+      resetBtn.className = 'btn btn-subtle btn-xs';
+      resetBtn.textContent = '↺';
+      resetBtn.title = '恢复跟随单扩展默认规则（清空 Hub 覆写规则）';
+      resetBtn.addEventListener('click', async () => {
+        try {
+          const view = await callHub('ResetUnitRuleToDefault', unit.profileUid, unit.carrierId);
+          applyIncomingView(view);
+          showToast('已恢复跟随默认规则');
+        } catch (err) {
+          showToast(err?.message || String(err), true);
+        }
+      });
+      row.appendChild(resetBtn);
+    }
     const outBtn = document.createElement('button');
     outBtn.type = 'button';
     outBtn.className = 'btn btn-subtle btn-xs';
@@ -1099,7 +1336,7 @@ function createZoneUnitRow(unit, currentZoneId, currentZoneUnits) {
     outBtn.title = '设为不参与排版（同步取消单扩展勾选，但保留原区规则与自由坐标）';
     outBtn.addEventListener('click', async () => {
       try {
-        const view = await callHub('AssignUnitZone', unit.profileUid, unit.carrierKey, 'none');
+        const view = await callHub('AssignUnitZone', unit.profileUid, unit.carrierId, 'none');
         applyIncomingView(view);
       } catch (err) {
         showToast(err?.message || String(err), true);
@@ -1117,7 +1354,7 @@ function createZoneUnitRow(unit, currentZoneId, currentZoneUnits) {
       inBtn.textContent = `放入 ${targetName}`;
       inBtn.addEventListener('click', async () => {
         try {
-          const view = await callHub('AssignUnitZone', unit.profileUid, unit.carrierKey, zones[0].id);
+          const view = await callHub('AssignUnitZone', unit.profileUid, unit.carrierId, zones[0].id);
           applyIncomingView(view);
         } catch (err) {
           showToast(err?.message || String(err), true);
@@ -1131,11 +1368,11 @@ function createZoneUnitRow(unit, currentZoneId, currentZoneUnits) {
   return row;
 }
 
-function createZoneUnitItem(unit, idx, currentZoneId, currentZoneUnits) {
+function createZoneUnitItem(unit, idx, currentZoneId) {
   if (state.zoneViewMode === 'list') {
-    return createZoneUnitRow(unit, currentZoneId, currentZoneUnits);
+    return createZoneUnitRow(unit, currentZoneId);
   }
-  return createZoneUnitGridCard(unit, idx, currentZoneId, currentZoneUnits);
+  return createZoneUnitGridCard(unit, idx, currentZoneId);
 }
 
 function summarizeZoneProfiles(units) {
@@ -1188,6 +1425,39 @@ function renderZones() {
 
   els.zonesList.innerHTML = '';
 
+  // Render read-only geometric merge suggestions with one-click batch merge
+  const suggestions = state.view?.mergeSuggestions || [];
+  for (const ms of suggestions) {
+    const banner = document.createElement('div');
+    banner.className = 'merge-suggestion-banner';
+    const text = document.createElement('span');
+    text.textContent = ms.reason || `发现 ${ms.zoneKeys.length} 个同尺寸平铺区，可一键合并`;
+    const ctrl = document.createElement('div');
+    ctrl.className = 'merge-suggestion-ctrl';
+    const brkLbl = document.createElement('label');
+    brkLbl.className = 'merge-suggestion-check';
+    const brkChk = document.createElement('input');
+    brkChk.type = 'checkbox';
+    brkChk.checked = Boolean(ms.recommendedBreakByProfile);
+    brkLbl.append(brkChk, '按号换行');
+    const mergeBtn = document.createElement('button');
+    mergeBtn.type = 'button';
+    mergeBtn.className = 'btn btn-primary btn-xs';
+    mergeBtn.textContent = '一键合并';
+    mergeBtn.addEventListener('click', async () => {
+      try {
+        const res = await callHub('MergeZoneGroup', ms.zoneKeys, brkChk.checked);
+        applyIncomingView(res.state);
+        showToast(`已合并 ${ms.zoneKeys.length} 个相似区`);
+      } catch (err) {
+        showToast(err?.message || String(err), true);
+      }
+    });
+    ctrl.append(brkLbl, mergeBtn);
+    banner.append(text, ctrl);
+    els.zonesList.appendChild(banner);
+  }
+
   for (const zp of projections) {
     const z = zp.zone;
     const isCollapsed = state.collapsedZoneIds.has(z.id);
@@ -1236,13 +1506,20 @@ function renderZones() {
     const pill = document.createElement('span');
     pill.className = 'zone-rule-pill';
     pill.dataset.zonePill = z.id;
-    pill.textContent = formatZoneRuleSummary(z);
+    pill.textContent = formatZoneRuleSummary(z, zp.displayIndex);
 
     const cnt = document.createElement('span');
     cnt.className = 'count-pill';
     cnt.textContent = `${zp.units?.length || 0} 窗`;
 
     titleWrap.append(zName, pill, cnt);
+    if (zp.displayMissing) {
+      const missPill = document.createElement('span');
+      missPill.className = 'zone-missing-pill';
+      missPill.textContent = '原屏离线';
+      missPill.title = '原显示器当前未连接，已暂时回退到当前屏';
+      titleWrap.appendChild(missPill);
+    }
     if (zp.overflowCount > 0) {
       const ovPill = document.createElement('span');
       ovPill.className = 'zone-overflow-pill';
@@ -1460,10 +1737,8 @@ function renderZones() {
       if (state.dragUnit && state.dragUnit.sourceZoneId !== z.id) {
         const draggedId = state.dragUnit.unitId;
         clearAllDragStates();
-        const ids = (zp.units || []).map((u) => u.id).filter((id) => id !== draggedId);
-        ids.push(draggedId);
         try {
-          const view = await callHub('ReorderZoneUnits', z.id, ids);
+          const view = await callHub('ReorderZoneUnits', z.id, draggedId, '', false);
           applyIncomingView(view);
         } catch (err) {
           showToast(err?.message || String(err), true);
@@ -1491,7 +1766,10 @@ function renderZones() {
           const res = await callHub('UpdateZoneRule', z.id, {
             name: z.name,
             anchor: z.anchor,
-            strategy: { ...z.strategy, type: 'grid', cols: fitCols, rows: fitRows }
+            strategy: {
+              type: 'grid',
+              grid: { cols: fitCols, rows: fitRows, gap: z.strategy?.grid?.gap ?? 0 }
+            }
           });
           if (res?.activeZoneKey && state.expandedZoneId === z.id) {
             state.expandedZoneId = res.activeZoneKey;
@@ -1507,7 +1785,7 @@ function renderZones() {
     }
 
     if (state.expandedZoneId === z.id) {
-      card.appendChild(buildZoneSettingsPanel(z, displays, zp.units?.length || 0));
+      card.appendChild(buildZoneSettingsPanel(z, displays, zp.units?.length || 0, zp.displayIndex));
     }
 
     if (!isCollapsed) {
@@ -1529,10 +1807,8 @@ function renderZones() {
         e.stopPropagation();
         const draggedId = state.dragUnit.unitId;
         clearAllDragStates();
-        const ids = (zp.units || []).map((u) => u.id).filter((id) => id !== draggedId);
-        ids.push(draggedId);
         try {
-          const view = await callHub('ReorderZoneUnits', z.id, ids);
+          const view = await callHub('ReorderZoneUnits', z.id, draggedId, '', false);
           applyIncomingView(view);
         } catch (err) {
           showToast(err?.message || String(err), true);
@@ -1547,7 +1823,7 @@ function renderZones() {
         list.appendChild(empty);
       } else {
         zp.units.forEach((u, idx) => {
-          list.appendChild(createZoneUnitItem(u, idx, z.id, zp.units));
+          list.appendChild(createZoneUnitItem(u, idx, z.id));
         });
       }
 
@@ -1604,7 +1880,7 @@ function renderZones() {
     noneList.appendChild(empty);
   } else {
     unassigned.forEach((u, idx) => {
-      noneList.appendChild(createZoneUnitItem(u, idx, 'none', unassigned));
+      noneList.appendChild(createZoneUnitItem(u, idx, 'none'));
     });
   }
   noneCard.appendChild(noneList);
@@ -1714,9 +1990,23 @@ function sanitizeFileName(name, fallback = 'profile') {
   return cleaned || fallback;
 }
 
+function isDrawerGroupCarrier(carrier) {
+  if (!carrier) return false;
+  const tabCount = Array.isArray(carrier.tabs) ? carrier.tabs.length : 0;
+  return tabCount !== 1 || carrier.ext?.ui?.group === true;
+}
+
+function markDrawerGroup(carrier) {
+  carrier.ext = { ...carrier.ext, ui: { ...carrier.ext?.ui, group: true } };
+}
+
 function openDrawer(profileUid) {
   state.drawerProfileUid = profileUid;
   state.showBatchBox = false;
+  state.showTemplateManager = false;
+  state.batchTrimExtras = false;
+  state.batchTarget = 'independent';
+  state.lastDeletedTemplate = null;
   state.showCopyPanel = false;
   state.showIOPanel = false;
   state.importedBundleEntries = [];
@@ -1726,6 +2016,10 @@ function openDrawer(profileUid) {
 function closeDrawer() {
   state.drawerProfileUid = null;
   state.showBatchBox = false;
+  state.showTemplateManager = false;
+  state.batchTrimExtras = false;
+  state.batchTarget = 'independent';
+  state.lastDeletedTemplate = null;
   state.showCopyPanel = false;
   state.showIOPanel = false;
   state.importedBundleEntries = [];
@@ -1749,20 +2043,76 @@ function scheduleDrawerWorkspaceSave(profile) {
   }, 240);
 }
 
-function populateDrawerTemplates(profile, selectedId = null) {
-  const tpls = profile.workspace.urlTemplates || [];
-  const prev = selectedId || els.batchTemplateSelect.value;
-  els.batchTemplateSelect.innerHTML = '';
-  for (const t of tpls) {
-    const opt = document.createElement('option');
-    opt.value = t.id;
-    opt.textContent = t.name || '模板';
-    els.batchTemplateSelect.appendChild(opt);
+function formatDrawerTemplateLabel(t) {
+  const name = (t.name || '').trim() || '未命名模板';
+  const note = (t.note || '').trim();
+  return note ? `${name} (${note})` : name;
+}
+
+function getSelectedDrawerTemplate(profile) {
+  const tpls = getEditableTemplates(profile?.workspace?.urlTemplates);
+  const targetId = els.batchTemplateSelect.value || state.batchSelectedTemplateId;
+  return tpls.find((t) => t.id === targetId) || tpls[0] || null;
+}
+
+function syncDrawerTemplateSummaryAndFields(profile) {
+  const tpls = getEditableTemplates(profile?.workspace?.urlTemplates);
+  const active = getSelectedDrawerTemplate(profile);
+  const hasTpl = Boolean(active);
+
+  els.batchTemplateEditorFields.classList.toggle('hidden', !hasTpl);
+  els.batchTemplateEmptyHint.classList.toggle('hidden', hasTpl);
+  els.btnDeleteTemplate.disabled = tpls.length === 0;
+
+  if (active) {
+    state.batchSelectedTemplateId = active.id;
+    writeHubPref('hub_batch_tpl_id', active.id);
+    els.batchTemplateName.value = active.name || '';
+    els.batchTemplatePattern.value = active.pattern || '';
+    els.batchTemplateNote.value = active.note || '';
+    const patternText = (active.pattern || '').trim();
+    const noteText = (active.note || '').trim();
+    const baseText = patternText || '未填写规则';
+    els.batchTemplateSummary.textContent = noteText ? `${baseText} · ${noteText}` : baseText;
+    els.batchTemplateSummary.title = els.batchTemplateSummary.textContent;
+    updateDrawerTemplateLiveTest(patternText);
+  } else {
+    els.batchTemplateName.value = '';
+    els.batchTemplatePattern.value = '';
+    els.batchTemplateNote.value = '';
+    els.batchTemplateSummary.textContent = '暂无可用模板，请先新建';
+    els.batchTemplateSummary.title = '';
+    updateDrawerTemplateLiveTest('');
   }
-  if (tpls.some((t) => t.id === prev)) els.batchTemplateSelect.value = prev;
-  const active = tpls.find((t) => t.id === els.batchTemplateSelect.value) || tpls[0];
-  els.batchTemplateName.value = active?.name || '';
-  els.batchTemplatePattern.value = active?.pattern || '';
+  syncDrawerTemplateUndoBar();
+}
+
+function populateDrawerTemplates(profile, selectedId = null) {
+  const tpls = getEditableTemplates(profile?.workspace?.urlTemplates);
+  const prev = selectedId || state.batchSelectedTemplateId || els.batchTemplateSelect.value;
+  els.batchTemplateSelect.innerHTML = '';
+  if (tpls.length === 0) {
+    const emptyOpt = document.createElement('option');
+    emptyOpt.value = '';
+    emptyOpt.textContent = '暂无模板';
+    els.batchTemplateSelect.appendChild(emptyOpt);
+    els.batchTemplateSelect.value = '';
+    els.batchTemplateSelect.disabled = true;
+  } else {
+    els.batchTemplateSelect.disabled = false;
+    for (const t of tpls) {
+      const opt = document.createElement('option');
+      opt.value = t.id;
+      opt.textContent = formatDrawerTemplateLabel(t);
+      els.batchTemplateSelect.appendChild(opt);
+    }
+    if (tpls.some((t) => t.id === prev)) {
+      els.batchTemplateSelect.value = prev;
+    } else {
+      els.batchTemplateSelect.value = tpls[0].id;
+    }
+  }
+  syncDrawerTemplateSummaryAndFields(profile);
 }
 
 function renderDrawerCopyPanel(profile) {
@@ -1829,10 +2179,259 @@ function populateImportBundlePicker(entries) {
   els.drawerIOJsonText.value = JSON.stringify(state.importedBundleEntries[0].workspace, null, 2);
 }
 
+function getActiveDrawerBatchPattern(profile) {
+  if (state.batchMode !== 'template') return '';
+  return getSelectedDrawerTemplate(profile)?.pattern || '';
+}
+
+function getDrawerTargetExistingCount(preset, targetVal) {
+  if (!preset) return 0;
+  if (targetVal === 'independent') {
+    return (preset.carriers || []).filter((c) => !isDrawerGroupCarrier(c)).length;
+  }
+  if (String(targetVal || '').startsWith('group:')) {
+    const grp = (preset.carriers || []).find((c) => c.id === targetVal.slice(6));
+    return Array.isArray(grp?.tabs) ? grp.tabs.length : 0;
+  }
+  return 0;
+}
+
+function hasDrawerBareTokenLines(rawText) {
+  const lines = String(rawText ?? '').split(/\r?\n/);
+  for (const rawLine of lines) {
+    const line = rawLine.trim();
+    if (!line || line.startsWith('#')) continue;
+    let token = line;
+    const tabIdx = line.indexOf('\t');
+    if (tabIdx !== -1) {
+      const l = line.slice(0, tabIdx).trim();
+      const r = line.slice(tabIdx + 1).trim();
+      if (l && r) token = r;
+    } else if (!line.includes('://')) {
+      const parts = line.split(/[,，]/).map((s) => s.trim()).filter(Boolean);
+      if (parts.length === 2) token = parts[1];
+    }
+    if (token && !/^[a-zA-Z][a-zA-Z0-9+.-]*:\/\//.test(token) && !token.startsWith('about:')) {
+      return true;
+    }
+  }
+  return false;
+}
+
+function updateDrawerTemplateLiveTest(patternText) {
+  if (!els.batchTemplateLiveTest) return;
+  const trimmed = String(patternText || '').trim();
+  if (!trimmed) {
+    els.batchTemplateLiveTest.textContent = '未填写规则：纯 ID 将按普通网址解析';
+    els.batchTemplateLiveTest.classList.add('is-warn');
+    return;
+  }
+  const sample = expandBatchEntriesDetailed('100012345678', trimmed)[0];
+  const hasPlaceholder = /\{id\}/i.test(trimmed);
+  els.batchTemplateLiveTest.classList.remove('is-warn');
+  els.batchTemplateLiveTest.textContent = hasPlaceholder
+    ? `试拼：100012345678 → ${sample?.url || ''}`
+    : `试拼（末尾追加）：100012345678 → ${sample?.url || ''}`;
+}
+
+function syncDrawerTemplateUndoBar() {
+  if (!els.batchTemplateUndoBar) return;
+  const deleted = state.lastDeletedTemplate;
+  els.batchTemplateUndoBar.classList.toggle('hidden', !deleted);
+  if (deleted && els.batchTemplateUndoText) {
+    els.batchTemplateUndoText.textContent = `已删除模板「${deleted.name || '未命名模板'}」`;
+  }
+}
+
+function renderDrawerStructuredPreview(container, { entries, warnMsg, isReplace, existingCount, willDeleteCount }) {
+  container.innerHTML = '';
+  container.classList.toggle('is-warn', Boolean(warnMsg));
+
+  if (warnMsg) {
+    const warnEl = document.createElement('div');
+    warnEl.textContent = warnMsg;
+    container.appendChild(warnEl);
+  }
+
+  if (entries.length === 0) {
+    if (!warnMsg) {
+      container.textContent = '粘贴内容后这里会实时预览解析结果';
+    }
+    return;
+  }
+
+  const replaceCount = isReplace ? Math.min(entries.length, existingCount) : 0;
+  const addCount = isReplace ? Math.max(0, entries.length - existingCount) : entries.length;
+
+  const headRow = document.createElement('div');
+  headRow.className = 'batch-preview-head';
+  const addPill = (text, cls) => {
+    const pill = document.createElement('span');
+    pill.className = `preview-stat-pill ${cls}`;
+    pill.textContent = text;
+    headRow.appendChild(pill);
+  };
+  addPill(`识别 ${entries.length} 条`, '');
+  if (replaceCount > 0) addPill(`替换 ${replaceCount}`, 'is-replace');
+  if (addCount > 0) addPill(`新增 ${addCount}`, 'is-add');
+  if (willDeleteCount > 0) addPill(`删除多余 ${willDeleteCount}`, 'is-del');
+  container.appendChild(headRow);
+
+  const list = document.createElement('div');
+  list.className = 'batch-preview-list';
+  const maxShow = 3;
+  entries.slice(0, maxShow).forEach((entry, i) => {
+    const row = document.createElement('div');
+    row.className = 'batch-preview-item';
+
+    const idxEl = document.createElement('span');
+    idxEl.className = 'preview-idx';
+    idxEl.textContent = `${i + 1}.`;
+
+    const opEl = document.createElement('span');
+    const rowIsReplace = isReplace && i < existingCount;
+    opEl.className = `preview-op-tag ${rowIsReplace ? 'is-replace' : 'is-add'}`;
+    opEl.textContent = rowIsReplace ? '替换' : '新增';
+
+    const nameEl = document.createElement('span');
+    nameEl.className = 'preview-name';
+    nameEl.textContent = entry.name;
+    nameEl.title = entry.name;
+
+    const arrowEl = document.createElement('span');
+    arrowEl.className = 'preview-arrow';
+    arrowEl.textContent = '→';
+
+    const urlEl = document.createElement('span');
+    urlEl.className = 'preview-url mono';
+    urlEl.textContent = entry.url;
+    urlEl.title = entry.url;
+
+    row.appendChild(idxEl);
+    row.appendChild(opEl);
+    row.appendChild(nameEl);
+    row.appendChild(arrowEl);
+    row.appendChild(urlEl);
+    list.appendChild(row);
+  });
+  container.appendChild(list);
+
+  if (entries.length > maxShow) {
+    const more = document.createElement('div');
+    more.className = 'batch-preview-more';
+    more.textContent = `… 其余 ${entries.length - maxShow} 条将一并写入`;
+    container.appendChild(more);
+  }
+}
+
 function updateDrawerBatchPreview() {
-  const entries = expandBatchEntries(els.batchInputText.value, els.batchTemplatePattern.value);
-  els.batchPreviewLine.textContent =
-    entries.length > 0 ? `已识别 ${entries.length} 条网址` : '输入后实时预览';
+  const profile = getDrawerProfile();
+  const preset = getActivePreset(profile);
+  const isTemplateMode = state.batchMode === 'template';
+  const pattern = getActiveDrawerBatchPattern(profile);
+  const rawVal = els.batchInputText.value || '';
+  const allowExtendedSchemes = Boolean(profile?.workspace?.options?.allowExtendedUrlSchemes);
+  const entries = expandBatchEntriesDetailed(rawVal, pattern, { allowExtendedSchemes });
+  const blockedExtendedCount = allowExtendedSchemes
+    ? 0
+    : Math.max(0, expandBatchEntriesDetailed(rawVal, pattern, { allowExtendedSchemes: true }).length - entries.length);
+  const targetVal = els.batchTargetSelect.value || state.batchTarget || 'independent';
+  const existingCount = getDrawerTargetExistingCount(preset, targetVal);
+  const isReplace = state.batchWriteMode === 'replace';
+
+  if (els.batchInputCount) {
+    els.batchInputCount.classList.toggle('hidden', entries.length === 0);
+    els.batchInputCount.textContent = `已识别 ${entries.length} 条`;
+  }
+  if (els.btnBatchClear) {
+    els.btnBatchClear.classList.toggle('hidden', rawVal.trim().length === 0);
+  }
+
+  const showTrim = isReplace && existingCount > 0;
+  const willDeleteCount = showTrim && state.batchTrimExtras && entries.length > 0 && entries.length < existingCount
+    ? existingCount - entries.length
+    : 0;
+  els.batchTrimRow.classList.toggle('hidden', !showTrim);
+  els.batchTrimRow.classList.toggle('is-danger', willDeleteCount > 0);
+  if (showTrim) {
+    if (entries.length === 0) {
+      els.batchTrimHint.textContent = `目标已有 ${existingCount} 项`;
+    } else if (entries.length < existingCount) {
+      const extra = existingCount - entries.length;
+      els.batchTrimHint.textContent = state.batchTrimExtras
+        ? `替换前 ${entries.length}，删除后 ${extra}`
+        : `替换前 ${entries.length}，保留后 ${extra}`;
+    } else if (entries.length === existingCount) {
+      els.batchTrimHint.textContent = `全部替换 ${existingCount} 项`;
+    } else {
+      els.batchTrimHint.textContent = `替换 ${existingCount}，追加 ${entries.length - existingCount}`;
+    }
+  }
+
+  els.btnBatchApply.classList.toggle('btn-danger', willDeleteCount > 0);
+  els.btnBatchApply.classList.toggle('btn-primary', willDeleteCount === 0);
+
+  if (entries.length > 0) {
+    if (isReplace) {
+      els.btnBatchApply.textContent =
+        willDeleteCount > 0
+          ? `替换并删除 ${willDeleteCount} 项 (${entries.length})`
+          : `替换写入 (${entries.length})`;
+    } else {
+      els.btnBatchApply.textContent = `追加写入 (${entries.length})`;
+    }
+  } else {
+    els.btnBatchApply.textContent = isReplace ? '替换写入' : '追加写入';
+  }
+
+  const editableTpls = getEditableTemplates(profile?.workspace?.urlTemplates);
+  let warnMsg = '';
+  if (isTemplateMode && editableTpls.length === 0) {
+    warnMsg = '暂无模板，请点上方「管理模板 → + 新建」';
+  } else if (isTemplateMode && !pattern.trim() && entries.length > 0 && hasDrawerBareTokenLines(rawVal)) {
+    warnMsg = '当前模板规则为空，纯 ID 会按普通网址解析';
+  } else if (blockedExtendedCount > 0) {
+    warnMsg = `已拦截 ${blockedExtendedCount} 条非常规协议链接（可在该账号扩展「高级选项」中放行）`;
+  }
+
+  renderDrawerStructuredPreview(els.batchPreviewLine, {
+    entries,
+    warnMsg,
+    isReplace,
+    existingCount,
+    willDeleteCount
+  });
+}
+
+function syncDrawerBatchUi() {
+  const isTemplate = state.batchMode === 'template';
+  const isReplace = state.batchWriteMode === 'replace';
+
+  els.btnBatchModePlain.classList.toggle('active', !isTemplate);
+  els.btnBatchModePlain.setAttribute('aria-pressed', String(!isTemplate));
+  els.btnBatchModeTemplate.classList.toggle('active', isTemplate);
+  els.btnBatchModeTemplate.setAttribute('aria-pressed', String(isTemplate));
+
+  els.batchTemplateSection.classList.toggle('hidden', !isTemplate);
+  els.batchTemplateManager.classList.toggle('hidden', !isTemplate || !state.showTemplateManager);
+  els.btnToggleTemplateMgr.classList.toggle('is-active', isTemplate && state.showTemplateManager);
+  els.btnToggleTemplateMgr.textContent = state.showTemplateManager ? '完成' : '管理模板';
+  if (els.batchInputCaption) {
+    els.batchInputCaption.innerHTML = isTemplate
+      ? '每行一个 ID 或网址（<code>#</code> 开头为注释）'
+      : '每行一个网址（<code>#</code> 开头为注释）';
+  }
+
+  els.btnBatchWriteReplace.classList.toggle('active', isReplace);
+  els.btnBatchWriteReplace.setAttribute('aria-pressed', String(isReplace));
+  els.btnBatchWriteAppend.classList.toggle('active', !isReplace);
+  els.btnBatchWriteAppend.setAttribute('aria-pressed', String(!isReplace));
+
+  els.batchInputText.placeholder = isTemplate
+    ? '每行一个 ID（或完整网址；支持表格复制「名称 + ID」两列）'
+    : '每行一个网址，直接粘贴即可（支持表格复制「名称 + 网址」两列）';
+
+  updateDrawerBatchPreview();
 }
 
 function renderDrawer() {
@@ -1874,38 +2473,51 @@ function renderDrawer() {
   els.btnPresetDelete.disabled = presets.length <= 1;
 
   els.drawerBatchBox.classList.toggle('hidden', !state.showBatchBox);
+  if (!Array.isArray(preset.carriers)) preset.carriers = [];
+  const singleCarriers = preset.carriers.filter((c) => !isDrawerGroupCarrier(c));
+  const groupCarriers = preset.carriers.filter((c) => isDrawerGroupCarrier(c));
+
   if (state.showBatchBox) {
     populateDrawerTemplates(profile);
-    els.batchTargetSelect.innerHTML = '<option value="independent">写入独立窗口</option>';
-    for (const g of preset.groups || []) {
+    const prevTarget = state.batchTarget || els.batchTargetSelect.value || 'independent';
+    els.batchTargetSelect.innerHTML = '';
+    const indOpt = document.createElement('option');
+    indOpt.value = 'independent';
+    indOpt.textContent = '写入独立窗口';
+    els.batchTargetSelect.appendChild(indOpt);
+    for (const g of groupCarriers) {
       const opt = document.createElement('option');
       opt.value = `group:${g.id}`;
       opt.textContent = `写入窗口组：${g.name}`;
       els.batchTargetSelect.appendChild(opt);
     }
-    updateDrawerBatchPreview();
+    const opts = Array.from(els.batchTargetSelect.options || els.batchTargetSelect.children || []);
+    const hasPrev = opts.some((o) => o.value === prevTarget);
+    state.batchTarget = hasPrev ? prevTarget : 'independent';
+    els.batchTargetSelect.value = state.batchTarget;
+    syncDrawerBatchUi();
   }
 
-  // Independent slots
-  const indSlots = preset.independentSlots || [];
-  els.drawerIndCount.textContent = String(indSlots.length);
+  // Single-tab carriers
+  els.drawerIndCount.textContent = String(singleCarriers.length);
   els.drawerIndList.innerHTML = '';
-  if (indSlots.length === 0) {
+  if (singleCarriers.length === 0) {
     const empty = document.createElement('div');
     empty.className = 'empty-hint';
-    empty.textContent = '暂无独立窗口，点击「+ 添加分页」或「批量贴 ID」';
+    empty.textContent = '暂无单页窗口，点击「+ 添加分页」或「批量贴入」';
     els.drawerIndList.appendChild(empty);
   } else {
-    for (const slot of indSlots) {
+    for (const carrier of singleCarriers) {
+      const slot = carrier.tabs[0];
       const row = document.createElement('div');
       row.className = 'slot-row';
 
       const chk = document.createElement('input');
       chk.type = 'checkbox';
       chk.className = 'row-check';
-      chk.checked = slot.selected !== false;
+      chk.checked = carrier.selected !== false;
       chk.addEventListener('change', () => {
-        slot.selected = chk.checked;
+        carrier.selected = chk.checked;
         saveDrawerWorkspaceNow(profile);
         renderDrawer();
       });
@@ -1923,8 +2535,9 @@ function renderDrawer() {
       const nameIn = document.createElement('input');
       nameIn.type = 'text';
       nameIn.className = 'slot-name-input';
-      nameIn.value = slot.name || '';
+      nameIn.value = carrier.name || slot.name || '';
       nameIn.addEventListener('input', () => {
+        carrier.name = nameIn.value;
         slot.name = nameIn.value;
         scheduleDrawerWorkspaceSave(profile);
       });
@@ -1963,13 +2576,14 @@ function renderDrawer() {
       toGrpBtn.className = 'btn btn-subtle btn-xs';
       toGrpBtn.textContent = '归入组';
       toGrpBtn.addEventListener('click', () => {
-        preset.independentSlots = preset.independentSlots.filter((s) => s.id !== slot.id);
-        let targetGrp = preset.groups[0];
+        preset.carriers = preset.carriers.filter((c) => c.id !== carrier.id);
+        let targetGrp = preset.carriers.find((c) => isDrawerGroupCarrier(c));
         if (!targetGrp) {
-          targetGrp = { id: makeId('grp'), name: '窗口组 1', selected: true, slots: [] };
-          preset.groups.push(targetGrp);
+          targetGrp = { id: makeId('car'), name: '窗口组 1', selected: true, tabs: [] };
+          preset.carriers.push(targetGrp);
         }
-        targetGrp.slots.push({ id: slot.id, name: slot.name, url: slot.url });
+        markDrawerGroup(targetGrp);
+        targetGrp.tabs.push({ id: slot.id, name: slot.name, url: slot.url });
         saveDrawerWorkspaceNow(profile);
         renderDrawer();
       });
@@ -1979,7 +2593,7 @@ function renderDrawer() {
       delBtn.className = 'btn btn-icon btn-danger-hover';
       delBtn.textContent = '×';
       delBtn.addEventListener('click', () => {
-        preset.independentSlots = preset.independentSlots.filter((s) => s.id !== slot.id);
+        preset.carriers = preset.carriers.filter((c) => c.id !== carrier.id);
         saveDrawerWorkspaceNow(profile);
         renderDrawer();
       });
@@ -1989,17 +2603,16 @@ function renderDrawer() {
     }
   }
 
-  // Groups
-  const groups = preset.groups || [];
-  els.drawerGrpCount.textContent = `${groups.length}组`;
+  // Multi-tab carriers
+  els.drawerGrpCount.textContent = `${groupCarriers.length}组`;
   els.drawerGroupList.innerHTML = '';
-  if (groups.length === 0) {
+  if (groupCarriers.length === 0) {
     const empty = document.createElement('div');
     empty.className = 'empty-hint';
-    empty.textContent = '暂无非独立窗口组';
+    empty.textContent = '暂无多标签窗口组';
     els.drawerGroupList.appendChild(empty);
   } else {
-    for (const grp of groups) {
+    for (const grp of groupCarriers) {
       const card = document.createElement('div');
       card.className = 'group-card';
 
@@ -2030,7 +2643,8 @@ function renderDrawer() {
       addPageBtn.className = 'btn btn-primary-soft btn-xs';
       addPageBtn.textContent = '+ 分页';
       addPageBtn.addEventListener('click', () => {
-        grp.slots.push({ id: makeId('gslot'), name: `分页 ${grp.slots.length + 1}`, url: '' });
+        markDrawerGroup(grp);
+        grp.tabs.push({ id: makeId('tab'), name: `分页 ${grp.tabs.length + 1}`, url: '' });
         saveDrawerWorkspaceNow(profile);
         renderDrawer();
       });
@@ -2040,7 +2654,7 @@ function renderDrawer() {
       delGrpBtn.className = 'btn btn-icon btn-danger-hover';
       delGrpBtn.textContent = '×';
       delGrpBtn.addEventListener('click', () => {
-        preset.groups = preset.groups.filter((g) => g.id !== grp.id);
+        preset.carriers = preset.carriers.filter((c) => c.id !== grp.id);
         saveDrawerWorkspaceNow(profile);
         renderDrawer();
       });
@@ -2048,7 +2662,7 @@ function renderDrawer() {
       head.append(chk, gNameIn, addPageBtn, delGrpBtn);
       card.appendChild(head);
 
-      for (const gs of grp.slots || []) {
+      for (const gs of grp.tabs || []) {
         const sRow = document.createElement('div');
         sRow.className = 'slot-row';
         const bound = isSlotBound(profile, gs);
@@ -2081,8 +2695,9 @@ function renderDrawer() {
         splitBtn.className = 'btn btn-subtle btn-xs';
         splitBtn.textContent = '↗ 独立';
         splitBtn.addEventListener('click', () => {
-          grp.slots = grp.slots.filter((s) => s.id !== gs.id);
-          preset.independentSlots.push({ id: gs.id, name: gs.name, url: gs.url, selected: true });
+          markDrawerGroup(grp);
+          grp.tabs = grp.tabs.filter((s) => s.id !== gs.id);
+          preset.carriers.push({ id: makeId('car'), name: gs.name || '窗口', selected: true, tabs: [{ id: gs.id, name: gs.name, url: gs.url }] });
           saveDrawerWorkspaceNow(profile);
           renderDrawer();
         });
@@ -2091,7 +2706,8 @@ function renderDrawer() {
         dBtn.className = 'btn btn-icon btn-danger-hover';
         dBtn.textContent = '×';
         dBtn.addEventListener('click', () => {
-          grp.slots = grp.slots.filter((s) => s.id !== gs.id);
+          markDrawerGroup(grp);
+          grp.tabs = grp.tabs.filter((s) => s.id !== gs.id);
           saveDrawerWorkspaceNow(profile);
           renderDrawer();
         });
@@ -2135,7 +2751,28 @@ function bindEvents() {
     renderZones();
   });
 
+  const closeExportMenu = () => {
+    const menu = document.getElementById('headerExportMenu');
+    if (menu) menu.removeAttribute('open');
+  };
+  document.addEventListener('click', (e) => {
+    const menu = document.getElementById('headerExportMenu');
+    if (menu && menu.hasAttribute('open') && !menu.contains(e.target)) {
+      menu.removeAttribute('open');
+    }
+  });
+
+  els.btnExportDiagnostics?.addEventListener('click', () => {
+    closeExportMenu();
+    runBusyAction(els.btnExportDiagnostics, async () => {
+      const res = await callHub('ExportDiagnosticsJSONToFile');
+      if (res?.canceled) return;
+      showToast(`已导出诊断数据（${res.profileCount} 个在线号）到 ${res.fileName}`);
+    });
+  });
+
   els.btnExportAllZip.addEventListener('click', () => {
+    closeExportMenu();
     runBusyAction(els.btnExportAllZip, async () => {
       const res = await callHub('ExportAllProfilesZipToFile');
       if (res?.canceled) return;
@@ -2176,6 +2813,19 @@ function bindEvents() {
   els.optWinBorderComp.addEventListener('change', saveGlobal);
   els.optMinimizeUnselected.addEventListener('change', saveGlobal);
 
+  if (els.btnClearPairedTokens) {
+    els.btnClearPairedTokens.addEventListener('click', async () => {
+      if (!confirmDangerClick(els.btnClearPairedTokens, '确认清空？')) return;
+      try {
+        const view = await callHub('ClearAllPairedTokens');
+        applyIncomingView(view, true);
+        showToast('已清空所有已配对凭据并断开在线会话');
+      } catch (err) {
+        showToast(err?.message || String(err), true);
+      }
+    });
+  }
+
   els.btnExecuteAll.addEventListener('click', () => {
     runBusyAction(els.btnExecuteAll, async () => {
       const res = await callHub('ExecuteAllZones');
@@ -2199,7 +2849,27 @@ function bindEvents() {
   els.drawerBackdrop.addEventListener('click', closeDrawer);
   els.btnDrawerClose.addEventListener('click', closeDrawer);
   document.addEventListener('keydown', (e) => {
-    if (e.key === 'Escape' && state.drawerProfileUid) closeDrawer();
+    if (e.key !== 'Escape' || !state.drawerProfileUid) return;
+    if (!els.presetRenameRow.classList.contains('hidden')) {
+      finishRename(false);
+      return;
+    }
+    if (state.showBatchBox) {
+      state.showBatchBox = false;
+      renderDrawer();
+      return;
+    }
+    if (state.showCopyPanel) {
+      state.showCopyPanel = false;
+      renderDrawer();
+      return;
+    }
+    if (state.showIOPanel) {
+      state.showIOPanel = false;
+      renderDrawer();
+      return;
+    }
+    closeDrawer();
   });
 
   els.presetSelect.addEventListener('change', () => {
@@ -2219,10 +2889,8 @@ function bindEvents() {
     const p = {
       id: makeId('preset'),
       name: `方案 ${profile.workspace.presets.length + 1}`,
-      anchorMode: 'followActive',
-      lockedAnchorBounds: null,
-      independentSlots: [],
-      groups: []
+      defaultRule: { name: '', anchor: { type: 'followActive' }, strategy: { type: 'tile', tile: { gap: 0, wrapMode: 'anchor' } } },
+      carriers: []
     };
     profile.workspace.presets.push(p);
     profile.workspace.activePresetId = p.id;
@@ -2255,15 +2923,27 @@ function bindEvents() {
   };
   els.btnPresetRenameSave.addEventListener('click', () => finishRename(true));
   els.btnPresetRenameCancel.addEventListener('click', () => finishRename(false));
+  els.presetRenameInput.addEventListener('keydown', (e) => {
+    if (e.key === 'Enter') {
+      e.preventDefault();
+      finishRename(true);
+    } else if (e.key === 'Escape') {
+      e.preventDefault();
+      e.stopPropagation();
+      finishRename(false);
+    }
+  });
 
   els.btnPresetDelete.addEventListener('click', () => {
     const profile = getDrawerProfile();
     if (!profile || profile.workspace.presets.length <= 1) return;
+    if (!confirmDangerClick(els.btnPresetDelete, '确认删除？')) return;
     const cur = getActivePreset(profile);
     profile.workspace.presets = profile.workspace.presets.filter((p) => p.id !== cur.id);
     profile.workspace.activePresetId = profile.workspace.presets[0].id;
     saveDrawerWorkspaceNow(profile);
     renderDrawer();
+    showToast(`已删除方案「${cur.name}」`);
   });
 
   els.btnDrawerCapture.addEventListener('click', async () => {
@@ -2376,12 +3056,18 @@ function bindEvents() {
     if (!file) return;
     try {
       if (file.name.toLowerCase().endsWith('.zip')) {
+        if (file.size > 20 * 1024 * 1024) {
+          throw new Error('ZIP 备份文件过大（超过 20MB 限制）');
+        }
         const buf = await file.arrayBuffer();
         const b64 = arrayBufferToBase64(buf);
         const entries = await callHub('ParseBackupZip', b64);
         populateImportBundlePicker(entries);
         showToast(`已读取 ZIP 备份中的 ${entries.length} 个 Profile，请选择后覆盖导入`);
       } else {
+        if (file.size > 4 * 1024 * 1024) {
+          throw new Error('JSON 配置文件过大（超过 4MB 限制）');
+        }
         const text = await file.text();
         const parsed = JSON.parse(text);
         if (parsed?.format === 'tiler-hub-backup' && Array.isArray(parsed.profiles) && parsed.profiles.length > 0) {
@@ -2413,7 +3099,7 @@ function bindEvents() {
       showToast('请先粘贴或读取配置文件内容', true);
       return;
     }
-    if (!window.confirm(`确定要用当前 JSON 覆盖导入到「${profile.alias}」吗？（保留备注名与 Hub 排版区归属）`)) {
+    if (!window.confirm(`确定要用当前 JSON 覆盖导入到「${profile.alias}」吗？（保留备注名，方案、网址及分区以 JSON 内容为准）`)) {
       return;
     }
     try {
@@ -2431,11 +3117,13 @@ function bindEvents() {
     const profile = getDrawerProfile();
     const preset = getActivePreset(profile);
     if (!profile || !preset) return;
-    preset.independentSlots.push({
-      id: makeId('slot'),
-      name: `分页 ${preset.independentSlots.length + 1}`,
-      url: '',
-      selected: true
+    if (!Array.isArray(preset.carriers)) preset.carriers = [];
+    const idx = preset.carriers.length + 1;
+    preset.carriers.push({
+      id: makeId('car'),
+      name: `窗口 ${idx}`,
+      selected: true,
+      tabs: [{ id: makeId('tab'), name: `分页 ${idx}`, url: '' }]
     });
     saveDrawerWorkspaceNow(profile);
     renderDrawer();
@@ -2445,12 +3133,12 @@ function bindEvents() {
     const profile = getDrawerProfile();
     const preset = getActivePreset(profile);
     if (!profile || !preset) return;
-    preset.groups.push({
-      id: makeId('grp'),
-      name: `窗口组 ${preset.groups.length + 1}`,
-      selected: true,
-      slots: []
-    });
+    if (!Array.isArray(preset.carriers)) preset.carriers = [];
+    const idx = preset.carriers.length + 1;
+    const id = makeId('car');
+    const group = { id, name: `窗口组 ${idx}`, selected: true, tabs: [] };
+    markDrawerGroup(group);
+    preset.carriers.push(group);
     saveDrawerWorkspaceNow(profile);
     renderDrawer();
   });
@@ -2458,42 +3146,177 @@ function bindEvents() {
   // Batch box in Drawer
   els.btnDrawerBatch.addEventListener('click', () => {
     state.showBatchBox = !state.showBatchBox;
+    if (state.showBatchBox) {
+      state.batchWriteMode = 'replace';
+      state.batchTrimExtras = false;
+      state.showTemplateManager = false;
+      state.batchTarget = 'independent';
+      els.batchTrimExtras.checked = false;
+    }
     renderDrawer();
+    if (state.showBatchBox) {
+      els.batchInputText.focus?.();
+    }
   });
-  els.btnBatchCancel.addEventListener('click', () => {
+  const closeBatchBox = () => {
     state.showBatchBox = false;
+    state.showTemplateManager = false;
+    state.lastDeletedTemplate = null;
     renderDrawer();
+  };
+  els.btnBatchCancel.addEventListener('click', closeBatchBox);
+  els.btnBatchCloseTop?.addEventListener('click', closeBatchBox);
+
+  els.btnBatchModePlain.addEventListener('click', () => {
+    state.batchMode = 'plain';
+    writeHubPref('hub_batch_mode', 'plain');
+    syncDrawerBatchUi();
+    els.batchInputText.focus?.();
   });
+  els.btnBatchModeTemplate.addEventListener('click', () => {
+    const profile = getDrawerProfile();
+    state.batchMode = 'template';
+    writeHubPref('hub_batch_mode', 'template');
+    if (profile) populateDrawerTemplates(profile);
+    syncDrawerBatchUi();
+    els.batchInputText.focus?.();
+  });
+  els.btnToggleTemplateMgr.addEventListener('click', () => {
+    state.showTemplateManager = !state.showTemplateManager;
+    syncDrawerBatchUi();
+    const profile = getDrawerProfile();
+    if (state.showTemplateManager && profile && getSelectedDrawerTemplate(profile)) {
+      els.batchTemplatePattern.focus?.();
+    }
+  });
+
+  els.btnBatchWriteReplace.addEventListener('click', () => {
+    state.batchWriteMode = 'replace';
+    syncDrawerBatchUi();
+  });
+  els.btnBatchWriteAppend.addEventListener('click', () => {
+    state.batchWriteMode = 'append';
+    syncDrawerBatchUi();
+  });
+  els.batchTargetSelect.addEventListener('change', () => {
+    state.batchTarget = els.batchTargetSelect.value || 'independent';
+    updateDrawerBatchPreview();
+  });
+  els.batchTrimExtras.addEventListener('change', () => {
+    state.batchTrimExtras = Boolean(els.batchTrimExtras.checked);
+    updateDrawerBatchPreview();
+  });
+
   els.batchTemplateSelect.addEventListener('change', () => {
     const profile = getDrawerProfile();
-    const tpl = (profile?.workspace?.urlTemplates || []).find((t) => t.id === els.batchTemplateSelect.value);
-    els.batchTemplateName.value = tpl?.name || '';
-    els.batchTemplatePattern.value = tpl?.pattern || '';
+    if (profile) syncDrawerTemplateSummaryAndFields(profile);
     updateDrawerBatchPreview();
   });
 
   const updateTemplateField = () => {
     const profile = getDrawerProfile();
-    const tpl = (profile?.workspace?.urlTemplates || []).find((t) => t.id === els.batchTemplateSelect.value);
+    const tpl = profile ? getSelectedDrawerTemplate(profile) : null;
     if (!profile || !tpl) return;
     tpl.name = els.batchTemplateName.value;
     tpl.pattern = els.batchTemplatePattern.value;
+    tpl.note = els.batchTemplateNote.value;
+    const opts = Array.from(els.batchTemplateSelect.options || els.batchTemplateSelect.children || []);
+    const activeOpt = opts.find((o) => o.value === tpl.id);
+    if (activeOpt) {
+      activeOpt.textContent = formatDrawerTemplateLabel(tpl);
+    }
+    const patternText = (tpl.pattern || '').trim();
+    const noteText = (tpl.note || '').trim();
+    const baseText = patternText || '未填写规则';
+    els.batchTemplateSummary.textContent = noteText ? `${baseText} · ${noteText}` : baseText;
+    els.batchTemplateSummary.title = els.batchTemplateSummary.textContent;
+    updateDrawerTemplateLiveTest(patternText);
+    if (els.batchTemplateSaveState) els.batchTemplateSaveState.textContent = '已自动保存';
     scheduleDrawerWorkspaceSave(profile);
     updateDrawerBatchPreview();
   };
   els.batchTemplateName.addEventListener('input', updateTemplateField);
   els.batchTemplatePattern.addEventListener('input', updateTemplateField);
+  els.batchTemplateNote.addEventListener('input', updateTemplateField);
+  els.btnInsertTplId?.addEventListener('click', () => {
+    const input = els.batchTemplatePattern;
+    if (!input) return;
+    const val = input.value || '';
+    const start = typeof input.selectionStart === 'number' ? input.selectionStart : val.length;
+    const end = typeof input.selectionEnd === 'number' ? input.selectionEnd : val.length;
+    input.value = val.slice(0, start) + '{id}' + val.slice(end);
+    updateTemplateField();
+    input.focus?.();
+    if (typeof input.setSelectionRange === 'function') {
+      input.setSelectionRange(start + 4, start + 4);
+    }
+  });
+  els.btnBatchClear?.addEventListener('click', () => {
+    els.batchInputText.value = '';
+    updateDrawerBatchPreview();
+    els.batchInputText.focus?.();
+  });
   els.batchInputText.addEventListener('input', updateDrawerBatchPreview);
+  els.batchInputText.addEventListener('keydown', (e) => {
+    if ((e.ctrlKey || e.metaKey) && e.key === 'Enter') {
+      e.preventDefault?.();
+      els.btnBatchApply.click?.();
+    }
+  });
 
   els.btnNewTemplate.addEventListener('click', () => {
     const profile = getDrawerProfile();
     if (!profile) return;
     const tpls = profile.workspace.urlTemplates || [];
-    const newTpl = { id: makeId('tpl'), name: `模板 ${tpls.length + 1}`, pattern: '', note: '' };
+    const editableCount = getEditableTemplates(tpls).length;
+    const newTpl = { id: makeId('tpl'), name: `模板 ${editableCount + 1}`, pattern: '', note: '' };
     tpls.push(newTpl);
+    profile.workspace.urlTemplates = tpls;
+    state.batchSelectedTemplateId = newTpl.id;
+    state.showTemplateManager = true;
+    state.lastDeletedTemplate = null;
     saveDrawerWorkspaceNow(profile);
     populateDrawerTemplates(profile, newTpl.id);
-    updateDrawerBatchPreview();
+    syncDrawerBatchUi();
+    els.batchTemplateName.focus?.();
+    els.batchTemplateName.select?.();
+  });
+
+  els.btnDeleteTemplate.addEventListener('click', () => {
+    const profile = getDrawerProfile();
+    if (!profile) return;
+    const tpl = getSelectedDrawerTemplate(profile);
+    if (!tpl) return;
+    state.lastDeletedTemplate = { ...tpl };
+    profile.workspace.urlTemplates = (profile.workspace.urlTemplates || []).filter((t) => t.id !== tpl.id);
+    if (profile.workspace.urlTemplates.length === 0) {
+      profile.workspace.urlTemplates.push({
+        id: 'tpl-plain',
+        name: '纯网址（无模板）',
+        pattern: '',
+        note: ''
+      });
+    }
+    state.batchSelectedTemplateId = '';
+    saveDrawerWorkspaceNow(profile);
+    populateDrawerTemplates(profile);
+    syncDrawerBatchUi();
+    showToast('已删除该模板，可在编辑区撤销');
+  });
+
+  els.btnUndoDeleteTemplate?.addEventListener('click', () => {
+    const profile = getDrawerProfile();
+    const restored = state.lastDeletedTemplate;
+    if (!profile || !restored) return;
+    const list = (profile.workspace.urlTemplates || []).filter((t) => !isLegacyPlainTemplate(t));
+    list.push({ ...restored });
+    profile.workspace.urlTemplates = list;
+    state.batchSelectedTemplateId = restored.id;
+    state.lastDeletedTemplate = null;
+    saveDrawerWorkspaceNow(profile);
+    populateDrawerTemplates(profile, restored.id);
+    syncDrawerBatchUi();
+    showToast(`已恢复模板「${restored.name || '未命名模板'}」`);
   });
 
   els.btnBroadcastTemplates.addEventListener('click', async () => {
@@ -2507,39 +3330,77 @@ function bindEvents() {
     const profile = getDrawerProfile();
     const preset = getActivePreset(profile);
     if (!profile || !preset) return;
-    const entries = expandBatchEntries(els.batchInputText.value, els.batchTemplatePattern.value);
+    const allowExtendedSchemes = Boolean(profile?.workspace?.options?.allowExtendedUrlSchemes);
+    const entries = expandBatchEntriesDetailed(els.batchInputText.value, getActiveDrawerBatchPattern(profile), { allowExtendedSchemes });
     if (entries.length === 0) {
-      showToast('没有识别到有效 ID 或网址', true);
+      showToast(state.batchMode === 'template' ? '没有识别到有效 ID 或网址' : '没有识别到有效网址', true);
       return;
     }
-    const targetVal = els.batchTargetSelect.value;
-    const mode = els.batchWriteMode.value;
+    const targetVal = els.batchTargetSelect.value || state.batchTarget || 'independent';
+    const mode = state.batchWriteMode;
+    let removedCount = 0;
+    if (!Array.isArray(preset.carriers)) preset.carriers = [];
     if (targetVal === 'independent') {
+      const singles = preset.carriers.filter((c) => !isDrawerGroupCarrier(c));
       if (mode === 'replace') {
         entries.forEach((e, idx) => {
-          if (idx < preset.independentSlots.length) preset.independentSlots[idx].url = e.url;
-          else preset.independentSlots.push({ id: makeId('slot'), name: e.name, url: e.url, selected: true });
+          if (idx < singles.length) {
+            const carrier = singles[idx];
+            const slot = carrier.tabs[0];
+            const nextName = resolveBatchReplacementName(slot.name || carrier.name, slot.url, e);
+            slot.url = e.url;
+            slot.name = nextName;
+            carrier.name = nextName;
+          } else {
+            preset.carriers.push({ id: makeId('car'), name: e.name, selected: true, tabs: [{ id: makeId('tab'), name: e.name, url: e.url }] });
+          }
         });
+        if (state.batchTrimExtras && entries.length < singles.length) {
+          const removeIds = new Set(singles.slice(entries.length).map((c) => c.id));
+          preset.carriers = preset.carriers.filter((c) => !removeIds.has(c.id));
+          removedCount = removeIds.size;
+        }
       } else {
-        for (const e of entries) preset.independentSlots.push({ id: makeId('slot'), name: e.name, url: e.url, selected: true });
+        for (const e of entries) {
+          preset.carriers.push({ id: makeId('car'), name: e.name, selected: true, tabs: [{ id: makeId('tab'), name: e.name, url: e.url }] });
+        }
       }
     } else if (targetVal.startsWith('group:')) {
-      const grp = preset.groups.find((g) => g.id === targetVal.slice(6));
+      const grp = preset.carriers.find((c) => c.id === targetVal.slice(6));
       if (!grp) return;
+      markDrawerGroup(grp);
+      if (!Array.isArray(grp.tabs)) grp.tabs = [];
       if (mode === 'replace') {
         entries.forEach((e, idx) => {
-          if (idx < grp.slots.length) grp.slots[idx].url = e.url;
-          else grp.slots.push({ id: makeId('gslot'), name: e.name, url: e.url });
+          if (idx < grp.tabs.length) {
+            grp.tabs[idx].name = resolveBatchReplacementName(grp.tabs[idx].name, grp.tabs[idx].url, e);
+            grp.tabs[idx].url = e.url;
+          } else {
+            grp.tabs.push({ id: makeId('tab'), name: e.name, url: e.url });
+          }
         });
+        if (state.batchTrimExtras && entries.length < grp.tabs.length) {
+          removedCount = grp.tabs.length - entries.length;
+          grp.tabs = grp.tabs.slice(0, entries.length);
+        }
       } else {
-        for (const e of entries) grp.slots.push({ id: makeId('gslot'), name: e.name, url: e.url });
+        for (const e of entries) grp.tabs.push({ id: makeId('tab'), name: e.name, url: e.url });
       }
     }
     els.batchInputText.value = '';
     state.showBatchBox = false;
+    state.showTemplateManager = false;
     saveDrawerWorkspaceNow(profile);
     renderDrawer();
-    showToast(`已写入 ${entries.length} 条网址`);
+    if (mode === 'replace') {
+      showToast(
+        removedCount > 0
+          ? `已替换写入 ${entries.length} 条，删除 ${removedCount} 条多余旧窗口`
+          : `已替换写入 ${entries.length} 条网址`
+      );
+    } else {
+      showToast(`已追加写入 ${entries.length} 条网址`);
+    }
   });
 }
 

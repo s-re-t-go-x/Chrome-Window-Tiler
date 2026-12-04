@@ -3,6 +3,7 @@
 <head>
   <meta charset="UTF-8">
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <meta http-equiv="Content-Security-Policy" content="default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; connect-src 'none'; object-src 'none'; base-uri 'none'; form-action 'none'">
   <title>多 Profile 排版总控台 · Chrome Window Tiler Hub</title>
   <link rel="stylesheet" href="/app.css">
 </head>
@@ -11,11 +12,11 @@
     <header class="app-header">
       <div class="header-left">
         <div class="brand-badge">
-          <svg class="brand-icon" viewBox="0 0 16 16" fill="none" aria-hidden="true">
-            <rect x="1" y="1" width="6" height="6" rx="1.5" fill="#f59e0b"/>
-            <rect x="9" y="1" width="6" height="6" rx="1.5" fill="#2457d6"/>
-            <rect x="1" y="9" width="6" height="6" rx="1.5" fill="#0f8a5f"/>
-            <rect x="9" y="9" width="6" height="6" rx="1.5" fill="#7c3aed"/>
+          <svg class="brand-icon" viewBox="0 0 64 64" fill="none" aria-hidden="true">
+            <rect x="2" y="2" width="60" height="60" rx="14.5" fill="#0144E9"/>
+            <rect x="10" y="11" width="16" height="42" rx="4" fill="#FFFFFF"/>
+            <rect x="30" y="11" width="24" height="17" rx="4" fill="#FDC81C"/>
+            <rect x="30" y="32" width="24" height="21" rx="4" fill="#FFFFFF"/>
           </svg>
           <span class="brand-title">多 Profile 排版总控台</span>
         </div>
@@ -23,13 +24,19 @@
       </div>
 
       <div class="header-right">
-        <button type="button" class="btn btn-subtle" id="btnExportAllZip" title="导出全部在线 Profile 配置为 ZIP 备份包（内含各号独立单扩展 JSON）">导出全部 (ZIP)</button>
+        <details class="header-menu" id="headerExportMenu">
+          <summary class="btn btn-subtle">导出 ▾</summary>
+          <div class="header-menu-pop" role="menu">
+            <button type="button" class="header-menu-item" id="btnExportAllZip" role="menuitem" title="导出全部在线 Profile 配置为 ZIP 备份包（内含各号独立单扩展 JSON）">导出全部配置 (ZIP)</button>
+            <button type="button" class="header-menu-item" id="btnExportDiagnostics" role="menuitem" title="导出零 URL 排版诊断数据 JSON（含扩展本地计算、Hub 规划、窗口实际坐标及最近运行轨迹，方便发给 AI 排错）">导出诊断数据 (.json)</button>
+          </div>
+        </details>
         <button type="button" class="btn btn-primary-soft" id="btnCaptureDesktop" title="扫描各在线 Profile 当前已打开的窗口位置，自动反推排版区规则并同步进 Hub">从桌面捕获布局</button>
         <button type="button" class="btn btn-primary-soft" id="btnAddZone">+ 新建排版区</button>
       </div>
     </header>
 
-    <div class="toast hidden" id="toastBanner"></div>
+    <div class="toast hidden" id="toastBanner" role="status" aria-live="polite"></div>
 
     <div class="hub-grid">
       <!-- Column 1: Live Online Profiles Summary -->
@@ -38,6 +45,7 @@
           <span class="col-title">在线 Profile 汇总</span>
           <span class="col-hint">随开随用 · 关窗即退</span>
         </div>
+        <div class="pair-card hidden" id="pairBanner" role="region" aria-label="新浏览器接入请求"></div>
         <div class="profiles-scroll" id="profilesList"></div>
       </aside>
 
@@ -77,19 +85,23 @@
             </div>
             <div class="switch-list">
               <label class="switch-row" title="补偿 Windows 10/11 约 7px 的隐形窗口边框阴影">
-                <span class="switch-label">Windows 7px 边框补偿</span>
+                <span class="switch-label">Windows 无缝边框补偿</span>
                 <span class="toggle-switch">
                   <input type="checkbox" id="optWinBorderComp">
                   <span class="toggle-track"></span>
                 </span>
               </label>
               <label class="switch-row" title="执行全局排版时将未分入任何排版区的窗口最小化">
-                <span class="switch-label">不排版窗口自动最小化</span>
+                <span class="switch-label">未参与窗口自动最小化</span>
                 <span class="toggle-switch">
                   <input type="checkbox" id="optMinimizeUnselected">
                   <span class="toggle-track"></span>
                 </span>
               </label>
+              <div class="switch-row" title="清空本机已保存的所有浏览器配对凭据并立即断开当前连接，之后各浏览器需点击「重新配对」并重新允许接入">
+                <span class="switch-label">已配对浏览器凭据</span>
+                <button type="button" class="btn btn-subtle btn-xs btn-danger-hover" id="btnClearPairedTokens">清空全部</button>
+              </div>
             </div>
           </div>
         </div>
@@ -100,7 +112,7 @@
           </button>
           <div class="secondary-actions">
             <button type="button" class="btn btn-subtle" id="btnAlignAll">仅对齐</button>
-            <button type="button" class="btn btn-subtle" id="btnMergeAll">全合单窗</button>
+            <button type="button" class="btn btn-subtle" id="btnMergeAll">合回单窗</button>
           </div>
         </footer>
       </aside>
@@ -134,7 +146,7 @@
       </div>
 
       <div class="drawer-subbar">
-        <span class="drawer-subbar-hint">配置迁移（不改备注名与 Hub 排版区）</span>
+        <span class="drawer-subbar-hint">配置迁移（不改备注名）</span>
         <div class="section-actions">
           <button type="button" class="btn btn-subtle btn-xs" id="btnDrawerCopyConfig">复制到其他号…</button>
           <button type="button" class="btn btn-subtle btn-xs" id="btnDrawerIO">导入 / 导出</button>
@@ -165,7 +177,7 @@
             <div class="copy-target-list" id="copyTargetList"></div>
           </div>
           <div class="tool-panel-footer">
-            <span class="batch-preview-line">仅复制方案与网址，保留备注名与分区</span>
+            <span class="batch-preview-line">仅复制方案与网址，不带源号 Hub 分区与排序</span>
             <button type="button" class="btn btn-primary btn-xs" id="btnCopyApply">确认复制</button>
           </div>
         </div>
@@ -195,7 +207,7 @@
             <textarea id="drawerIOJsonText" class="textarea-control mono" rows="6" placeholder="此处显示当前单号标准 JSON，或粘贴/读取待导入的配置 JSON"></textarea>
           </div>
           <div class="tool-panel-footer">
-            <span class="batch-preview-line">导入仅覆盖方案与网址，保留备注名与分区</span>
+            <span class="batch-preview-line">导入将按 JSON 覆盖方案、网址及备份中的分区，保留备注名</span>
             <button type="button" class="btn btn-primary btn-xs" id="btnDrawerImportApply">覆盖导入到此号</button>
           </div>
         </div>
@@ -207,33 +219,111 @@
           <div class="section-header">
             <span class="section-title">独立窗口 <span class="count-pill" id="drawerIndCount">0</span></span>
             <div class="section-actions">
-              <button type="button" class="btn btn-subtle btn-xs" id="btnDrawerBatch">批量贴 ID</button>
+              <button type="button" class="btn btn-subtle btn-xs" id="btnDrawerBatch">批量贴入</button>
               <button type="button" class="btn btn-primary-soft btn-xs" id="btnDrawerAddInd">+ 添加分页</button>
             </div>
           </div>
 
-          <!-- Inline Expandable Batch ID / Template Box -->
+          <!-- Inline Expandable Batch Paste / URL Template Box -->
           <div class="batch-panel hidden" id="drawerBatchBox">
-            <div class="batch-row">
-              <select id="batchTemplateSelect" class="select-control"></select>
-              <input type="text" id="batchTemplateName" class="input-control flex-1" placeholder="模板名">
-              <button type="button" class="btn btn-subtle btn-xs" id="btnNewTemplate">+ 模板</button>
-              <button type="button" class="btn btn-subtle btn-xs" id="btnBroadcastTemplates" title="把当前这套模板复制到全部在线 Profile">同步到全部号</button>
+            <div class="batch-panel-header">
+              <div class="batch-panel-title-wrap">
+                <span class="batch-panel-title">批量粘贴网址 / ID</span>
+                <span class="batch-panel-sub">支持表格复制「名称 + 网址/ID」两列</span>
+              </div>
+              <button type="button" class="btn btn-icon" id="btnBatchCloseTop" aria-label="收起批量面板">×</button>
             </div>
-            <input type="text" id="batchTemplatePattern" class="input-control mono" placeholder="https://www.messenger.com/t/{id}">
-            <div class="batch-row">
-              <select id="batchTargetSelect" class="select-control flex-1"></select>
-              <select id="batchWriteMode" class="select-control">
-                <option value="append">追加生成</option>
-                <option value="replace">顺序替换</option>
-              </select>
+
+            <div class="segmented-control batch-seg batch-mode-switch" role="group" aria-label="输入模式">
+              <button type="button" class="seg-btn active" id="btnBatchModePlain" aria-pressed="true">纯网址</button>
+              <button type="button" class="seg-btn" id="btnBatchModeTemplate" aria-pressed="false">按模板拼 ID</button>
             </div>
-            <textarea id="batchInputText" class="textarea-control" rows="4" placeholder="每行一个 ID 或 名称,ID（支持表格复制）"></textarea>
+
+            <div class="batch-template-section hidden" id="batchTemplateSection">
+              <div class="batch-template-bar">
+                <select id="batchTemplateSelect" class="select-control template-select" title="选择链接模板"></select>
+                <span id="batchTemplateSummary" class="batch-template-summary mono"></span>
+                <button type="button" class="btn btn-subtle btn-xs" id="btnToggleTemplateMgr">管理模板</button>
+              </div>
+
+              <div class="template-manager-card hidden" id="batchTemplateManager">
+                <div class="template-manager-head">
+                  <div class="template-manager-title-group">
+                    <span class="template-manager-title">模板编辑</span>
+                    <span class="tpl-save-pill" id="batchTemplateSaveState">已自动保存</span>
+                  </div>
+                  <div class="template-manager-actions">
+                    <button type="button" class="btn btn-primary-soft btn-xs" id="btnNewTemplate">+ 新建</button>
+                    <button type="button" class="btn btn-subtle btn-xs btn-danger-hover" id="btnDeleteTemplate">删除</button>
+                    <button type="button" class="btn btn-subtle btn-xs" id="btnBroadcastTemplates" title="把当前这套模板复制到全部在线 Profile">同步到全部号</button>
+                  </div>
+                </div>
+
+                <div class="tpl-undo-bar hidden" id="batchTemplateUndoBar">
+                  <span id="batchTemplateUndoText"></span>
+                  <button type="button" class="tpl-undo-btn" id="btnUndoDeleteTemplate">撤销删除</button>
+                </div>
+
+                <div class="template-editor-fields" id="batchTemplateEditorFields">
+                  <div class="tpl-field">
+                    <label class="tpl-field-label" for="batchTemplateName">模板名称</label>
+                    <input type="text" id="batchTemplateName" class="input-control" placeholder="例如：Messenger 小组">
+                  </div>
+                  <div class="tpl-field">
+                    <div class="tpl-field-head">
+                      <label class="tpl-field-label" for="batchTemplatePattern">链接规则</label>
+                      <button type="button" class="tpl-chip-btn" id="btnInsertTplId" title="在光标处插入 {id} 占位符">+ 插入 {id}</button>
+                    </div>
+                    <input type="text" id="batchTemplatePattern" class="input-control mono" placeholder="例如：https://www.messenger.com/t/{id}">
+                    <div class="tpl-live-test mono" id="batchTemplateLiveTest"></div>
+                  </div>
+                  <div class="tpl-field">
+                    <label class="tpl-field-label" for="batchTemplateNote">备注（可选）</label>
+                    <input type="text" id="batchTemplateNote" class="input-control" placeholder="例如：账号用途或分组说明">
+                  </div>
+                </div>
+                <div class="empty-hint hidden" id="batchTemplateEmptyHint">暂无模板，点「+ 新建」创建</div>
+              </div>
+            </div>
+
+            <div class="batch-input-group">
+              <div class="batch-input-head">
+                <span class="batch-input-caption" id="batchInputCaption">每行一个网址（<code>#</code> 开头为注释）</span>
+                <div class="batch-input-meta">
+                  <span class="batch-count-pill hidden" id="batchInputCount"></span>
+                  <button type="button" class="btn-text-xs hidden" id="btnBatchClear">清空</button>
+                </div>
+              </div>
+              <textarea id="batchInputText" class="textarea-control batch-textarea" rows="5" placeholder="每行一个网址，直接粘贴即可（支持表格复制「名称 + 网址」两列）"></textarea>
+            </div>
+
+            <!-- Common Region: Write Target + Strategy + Trim Extras -->
+            <div class="batch-write-card">
+              <div class="batch-options-bar">
+                <span class="batch-inline-label">写入到</span>
+                <select id="batchTargetSelect" class="select-control flex-1" aria-label="写入目标"></select>
+                <div class="segmented-control batch-seg batch-write-switch" role="group" aria-label="写入方式">
+                  <button type="button" class="seg-btn active" id="btnBatchWriteReplace" aria-pressed="true">替换现有</button>
+                  <button type="button" class="seg-btn" id="btnBatchWriteAppend" aria-pressed="false">追加末尾</button>
+                </div>
+              </div>
+
+              <div class="batch-trim-row hidden" id="batchTrimRow">
+                <label class="batch-trim-check">
+                  <input type="checkbox" id="batchTrimExtras">
+                  <span>同时删除多余旧窗口</span>
+                </label>
+                <span class="batch-trim-hint" id="batchTrimHint"></span>
+              </div>
+            </div>
+
+            <div class="batch-preview-line" id="batchPreviewLine">粘贴内容后这里会实时预览解析结果</div>
+
             <div class="batch-footer">
-              <span class="batch-preview-line" id="batchPreviewLine">输入后实时预览</span>
+              <span class="batch-shortcut-hint"><kbd class="batch-kbd">Ctrl</kbd>+<kbd class="batch-kbd">Enter</kbd> 快速写入</span>
               <div class="section-actions">
                 <button type="button" class="btn btn-subtle btn-xs" id="btnBatchCancel">取消</button>
-                <button type="button" class="btn btn-primary btn-xs" id="btnBatchApply">确认写入</button>
+                <button type="button" class="btn btn-primary btn-xs" id="btnBatchApply">替换写入</button>
               </div>
             </div>
           </div>
@@ -253,6 +343,7 @@
     </aside>
   </div>
 
+  <script src="/url-batch.js"></script>
   <script src="/app.js"></script>
 </body>
 </html>

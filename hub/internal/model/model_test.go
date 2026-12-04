@@ -6,128 +6,123 @@ import (
 )
 
 func TestNormalizeZoneRulePrunesIrrelevantFields(t *testing.T) {
-	// freeform forces monitorArea(DisplayIndex, "full") and clears all other strategy/anchor fields
+	// freeform forces monitorArea(display, "full") and clears all other strategy/anchor branches
 	ff := NormalizeZoneRule(ZoneRule{
 		Name: "  自定义散窗  ",
 		Anchor: ZoneAnchor{
-			Type:         "fixedRect",
-			DisplayIndex: 2,
-			AreaPreset:   "leftHalf",
-			FixedRect:    Rect{Left: 100, Top: 100, Width: 800, Height: 600},
+			Type:        "fixedRect",
+			MonitorArea: &MonitorAreaAnchor{Display: DisplayRefForIndex(2), AreaPreset: "leftHalf"},
+			FixedRect:   &Rect{Left: 100, Top: 100, Width: 800, Height: 600},
 		},
 		Strategy: ZoneStrategy{
-			Type:       "freeform",
-			Gap:        12,
-			WrapMode:   "screenLeft",
-			Cols:       4,
-			Rows:       3,
-			OffsetX:    30,
-			OffsetY:    40,
-			TileWidth:  640,
-			TileHeight: 480,
+			Type:    "freeform",
+			Tile:    &TileStrategy{Gap: 12, WrapMode: "screenLeft", Width: 640, Height: 480},
+			Grid:    &GridStrategy{Cols: 4, Rows: 3, Gap: 8},
+			Cascade: &CascadeStrategy{OffsetX: 30, OffsetY: 40},
 		},
 	})
 	if ff.Name != "自定义散窗" {
 		t.Fatalf("expected trimmed name, got %q", ff.Name)
 	}
-	if ff.Anchor.Type != "monitorArea" || ff.Anchor.DisplayIndex != 2 || ff.Anchor.AreaPreset != "full" || ff.Anchor.FixedRect != (Rect{}) {
+	if ff.Anchor.Type != "monitorArea" || ff.Anchor.MonitorArea == nil || ff.Anchor.MonitorArea.Display.FallbackIndex != 2 ||
+		ff.Anchor.MonitorArea.AreaPreset != "full" || ff.Anchor.FixedRect != nil {
 		t.Fatalf("unexpected freeform anchor normalization: %+v", ff.Anchor)
 	}
-	if ff.Strategy != (ZoneStrategy{Type: "freeform"}) {
-		t.Fatalf("expected all extra strategy fields zeroed for freeform, got %+v", ff.Strategy)
+	if ff.Strategy.Type != "freeform" || ff.Strategy.Tile != nil || ff.Strategy.Grid != nil || ff.Strategy.Cascade != nil {
+		t.Fatalf("expected all extra strategy branches nil for freeform, got %+v", ff.Strategy)
 	}
 
-	// fixedRect + stack clears monitorArea fields and strategy params
+	// fixedRect + stack clears monitorArea branch and strategy params, and quantizes fixedRect to 8px
 	st := NormalizeZoneRule(ZoneRule{
 		Anchor: ZoneAnchor{
-			Type:         "fixedRect",
-			DisplayIndex: 1,
-			AreaPreset:   "rightHalf",
-			FixedRect:    Rect{Left: 50, Top: 60, Width: 700, Height: 500, Overflowed: true},
+			Type:        "fixedRect",
+			MonitorArea: &MonitorAreaAnchor{Display: DisplayRefForIndex(1), AreaPreset: "rightHalf"},
+			FixedRect:   &Rect{Left: 49, Top: 62, Width: 702, Height: 503},
 		},
 		Strategy: ZoneStrategy{
-			Type:     "stack",
-			Gap:      10,
-			WrapMode: "screenLeft",
-			Cols:     5,
-			Rows:     5,
-			OffsetX:  20,
+			Type:    "stack",
+			Grid:    &GridStrategy{Cols: 5, Rows: 5, Gap: 10},
+			Cascade: &CascadeStrategy{OffsetX: 20, OffsetY: 20},
 		},
 	})
-	if st.Anchor.DisplayIndex != 0 || st.Anchor.AreaPreset != "" || st.Anchor.FixedRect.Overflowed {
+	if st.Anchor.MonitorArea != nil || st.Anchor.FixedRect == nil {
 		t.Fatalf("expected fixedRect anchor cleanup, got %+v", st.Anchor)
 	}
-	if st.Strategy != (ZoneStrategy{Type: "stack"}) {
+	wantQ := Rect{Left: 48, Top: 64, Width: 704, Height: 504}
+	if *st.Anchor.FixedRect != wantQ {
+		t.Fatalf("expected 8px quantized fixedRect %+v, got %+v", wantQ, *st.Anchor.FixedRect)
+	}
+	if st.Strategy.Type != "stack" || st.Strategy.Grid != nil || st.Strategy.Tile != nil || st.Strategy.Cascade != nil {
 		t.Fatalf("expected stack strategy cleanup, got %+v", st.Strategy)
 	}
 
-	// fixedRect + tile clears TileWidth/TileHeight (only valid for monitorArea)
+	// fixedRect + tile clears monitorArea Tile.Width/Height and keeps BreakByProfile/MaxPerRow
 	ft := NormalizeZoneRule(ZoneRule{
 		Anchor: ZoneAnchor{
 			Type:      "fixedRect",
-			FixedRect: Rect{Left: -7, Top: 0, Width: 654, Height: 520},
+			FixedRect: &Rect{Left: -7, Top: 0, Width: 654, Height: 520},
 		},
 		Strategy: ZoneStrategy{
-			Type:       "tile",
-			Gap:        8,
-			WrapMode:   "screenLeft",
-			TileWidth:  700,
-			TileHeight: 500,
-			Cols:       3,
+			Type: "tile",
+			Tile: &TileStrategy{
+				Gap:            8,
+				WrapMode:       "screenLeft",
+				Width:          700,
+				Height:         500,
+				MaxPerRow:      4,
+				BreakByProfile: true,
+			},
+			Grid: &GridStrategy{Cols: 3, Rows: 2},
 		},
 	})
-	if ft.Strategy.TileWidth != 0 || ft.Strategy.TileHeight != 0 || ft.Strategy.Cols != 0 {
+	if ft.Strategy.Tile == nil || ft.Strategy.Tile.Width != 0 || ft.Strategy.Tile.Height != 0 || ft.Strategy.Grid != nil {
 		t.Fatalf("expected fixedRect+tile to zero monitorArea/grid fields, got %+v", ft.Strategy)
+	}
+	if ft.Strategy.Tile.MaxPerRow != 4 || !ft.Strategy.Tile.BreakByProfile {
+		t.Fatalf("expected MaxPerRow=4 and BreakByProfile=true preserved, got %+v", ft.Strategy.Tile)
 	}
 }
 
-func TestZoneRulesEquivalent(t *testing.T) {
-	base := ZoneRule{
-		Name: "",
-		Anchor: ZoneAnchor{
-			Type:      "fixedRect",
-			FixedRect: Rect{Left: 0, Top: 0, Width: 654, Height: 520},
-		},
-		Strategy: ZoneStrategy{Type: "tile", Gap: 0, WrapMode: "anchor"},
+func TestZoneRulesEquivalentTransitivityAndQuantization(t *testing.T) {
+	// Quantization: 0 and 3 both snap to 0 -> equivalent; 8 snaps to 8 -> distinct
+	r0 := ZoneRule{
+		Anchor:   ZoneAnchor{Type: "fixedRect", FixedRect: &Rect{Left: 0, Top: 0, Width: 640, Height: 520}},
+		Strategy: ZoneStrategy{Type: "tile", Tile: &TileStrategy{Gap: 0, WrapMode: "anchor"}},
 	}
-	withinTol := ZoneRule{
-		Name: "左侧平铺",
-		Anchor: ZoneAnchor{
-			Type:      "fixedRect",
-			FixedRect: Rect{Left: 8, Top: -6, Width: 660, Height: 515},
-		},
-		Strategy: ZoneStrategy{Type: "tile", Gap: 0, WrapMode: "anchor"},
+	r3 := ZoneRule{
+		Anchor:   ZoneAnchor{Type: "fixedRect", FixedRect: &Rect{Left: 3, Top: -3, Width: 642, Height: 518}},
+		Strategy: ZoneStrategy{Type: "tile", Tile: &TileStrategy{Gap: 0, WrapMode: "anchor"}},
 	}
-	if !ZoneRulesEquivalent(base, withinTol) {
-		t.Fatalf("expected rules within 8px and one empty name to be equivalent")
+	r9 := ZoneRule{
+		Anchor:   ZoneAnchor{Type: "fixedRect", FixedRect: &Rect{Left: 9, Top: 0, Width: 640, Height: 520}},
+		Strategy: ZoneStrategy{Type: "tile", Tile: &TileStrategy{Gap: 0, WrapMode: "anchor"}},
 	}
-
-	outOfTol := ZoneRule{
-		Anchor: ZoneAnchor{
-			Type:      "fixedRect",
-			FixedRect: Rect{Left: 9, Top: 0, Width: 654, Height: 520},
-		},
-		Strategy: ZoneStrategy{Type: "tile", Gap: 0, WrapMode: "anchor"},
+	if !ZoneRulesEquivalent(r0, r3) || DeriveZoneKey(r0) != DeriveZoneKey(r3) {
+		t.Fatalf("expected rules quantized to same 8px bucket to be equivalent with identical key")
 	}
-	if ZoneRulesEquivalent(base, outOfTol) {
-		t.Fatalf("expected 9px fixedRect difference not to be equivalent")
+	if ZoneRulesEquivalent(r0, r9) || DeriveZoneKey(r0) == DeriveZoneKey(r9) {
+		t.Fatalf("expected rules in different 8px buckets not to be equivalent")
 	}
 
-	namedA := ZoneRule{
-		Name:     "A组",
-		Anchor:   ZoneAnchor{Type: "monitorArea", DisplayIndex: 0, AreaPreset: "full"},
-		Strategy: ZoneStrategy{Type: "grid", Cols: 3, Rows: 2, Gap: 0},
+	// Strict naming: empty name does NOT merge with explicit name (preserves transitivity)
+	unnamed := ZoneRule{
+		Name:     "",
+		Anchor:   ZoneAnchor{Type: "monitorArea", MonitorArea: &MonitorAreaAnchor{Display: DisplayRefForIndex(0), AreaPreset: "full"}},
+		Strategy: ZoneStrategy{Type: "grid", Grid: &GridStrategy{Cols: 3, Rows: 2}},
 	}
-	namedB := ZoneRule{
-		Name:     "B组",
-		Anchor:   ZoneAnchor{Type: "monitorArea", DisplayIndex: 0, AreaPreset: "full"},
-		Strategy: ZoneStrategy{Type: "grid", Cols: 3, Rows: 2, Gap: 0},
+	namedA := unnamed
+	namedA.Name = "A组"
+	namedB := unnamed
+	namedB.Name = "B组"
+
+	if ZoneRulesEquivalent(unnamed, namedA) {
+		t.Fatalf("expected unnamed zone NOT to collapse into named zone (strict equivalence)")
 	}
 	if ZoneRulesEquivalent(namedA, namedB) {
-		t.Fatalf("expected explicitly named zones with different names not to be equivalent")
+		t.Fatalf("expected differently named zones NOT to be equivalent")
 	}
-	if DeriveZoneKey(namedA) == DeriveZoneKey(namedB) {
-		t.Fatalf("expected different zoneKeys for differently named zones")
+	if DeriveZoneKey(namedA) == DeriveZoneKey(namedB) || DeriveZoneKey(unnamed) == DeriveZoneKey(namedA) {
+		t.Fatalf("expected distinct zoneKeys for unnamed, A组, B组")
 	}
 
 	re := regexp.MustCompile(`^dz-[0-9a-f]{16}$`)
@@ -141,7 +136,7 @@ func TestDefaultDisplayNameForRule(t *testing.T) {
 		t.Fatalf("unexpected default display name: %q", got)
 	}
 	ff := ZoneRule{
-		Anchor:   ZoneAnchor{Type: "monitorArea", DisplayIndex: 1},
+		Anchor:   ZoneAnchor{Type: "monitorArea", MonitorArea: &MonitorAreaAnchor{Display: DisplayRefForIndex(1)}},
 		Strategy: ZoneStrategy{Type: "freeform"},
 	}
 	if got := DefaultDisplayNameForRule(ff); got != "屏2 自由坐标" {
@@ -155,22 +150,30 @@ func TestDefaultDisplayNameForRule(t *testing.T) {
 }
 
 func TestClonePresetWithNewIDs(t *testing.T) {
-	locked := Rect{Left: 12, Top: 24, Width: 640, Height: 480}
+	locked := Rect{Left: 16, Top: 24, Width: 640, Height: 480}
+	hubRule := DefaultDraftZoneRule()
+	c1 := Carrier{
+		ID:       "car-1",
+		Name:     "A",
+		Selected: true,
+		Tabs:     []TabSlot{{ID: "t1", Name: "A", URL: "https://a.com"}},
+	}
+	c1.SetHubMeta(&HubCarrierMeta{Rule: &hubRule, Rank: RankForIndex(0)})
+
 	src := Preset{
-		ID:                 "preset-orig",
-		Name:               "主力方案",
-		AnchorMode:         "lockedBounds",
-		LockedAnchorBounds: &locked,
-		IndependentSlots: []Slot{
-			{ID: "s1", Name: "A", URL: "https://a.com", Selected: BoolPtr(true)},
-			{ID: "s2", Name: "B", URL: "https://b.com", Selected: BoolPtr(false)},
+		ID:   "preset-orig",
+		Name: "主力方案",
+		DefaultRule: ZoneRule{
+			Anchor:   ZoneAnchor{Type: "fixedRect", FixedRect: &locked},
+			Strategy: ZoneStrategy{Type: "tile", Tile: &TileStrategy{Gap: 0, WrapMode: "anchor"}},
 		},
-		Groups: []Group{
+		Carriers: []Carrier{
+			c1,
 			{
-				ID:       "g1",
+				ID:       "car-2",
 				Name:     "组1",
-				Selected: true,
-				Slots:    []Slot{{ID: "gs1", Name: "T1", URL: "https://t1.com"}},
+				Selected: false,
+				Tabs:     []TabSlot{{ID: "t2", Name: "T1", URL: "https://t1.com"}},
 			},
 		},
 	}
@@ -181,13 +184,16 @@ func TestClonePresetWithNewIDs(t *testing.T) {
 	if cloned.Name != "主力方案 (副本 2)" {
 		t.Fatalf("expected deduplicated name '主力方案 (副本 2)', got %q", cloned.Name)
 	}
-	if cloned.ID == src.ID || cloned.IndependentSlots[0].ID == "s1" || cloned.Groups[0].ID == "g1" || cloned.Groups[0].Slots[0].ID == "gs1" {
+	if cloned.ID == src.ID || cloned.Carriers[0].ID == "car-1" || cloned.Carriers[0].Tabs[0].ID == "t1" {
 		t.Fatalf("expected all cloned IDs to be regenerated")
 	}
-	if cloned.AnchorMode != "lockedBounds" || cloned.LockedAnchorBounds == nil || *cloned.LockedAnchorBounds != locked {
-		t.Fatalf("expected lockedBounds deep-copied, got %+v", cloned.LockedAnchorBounds)
+	if cloned.DefaultRule.Anchor.Type != "fixedRect" || cloned.DefaultRule.Anchor.FixedRect == nil || *cloned.DefaultRule.Anchor.FixedRect != locked {
+		t.Fatalf("expected DefaultRule deep-copied, got %+v", cloned.DefaultRule)
 	}
-	if cloned.IndependentSlots[1].IsSelected() {
-		t.Fatalf("expected slot s2 selected=false preserved")
+	if cloned.Carriers[1].Selected {
+		t.Fatalf("expected carrier 2 selected=false preserved")
+	}
+	if _, hasHub := cloned.Carriers[0].GetHubMeta(); hasHub {
+		t.Fatalf("expected hub ext stripped on preset clone")
 	}
 }

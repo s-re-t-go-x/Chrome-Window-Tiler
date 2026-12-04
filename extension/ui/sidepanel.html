@@ -1,0 +1,393 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>窗口分组对齐控制台</title>
+  <link rel="stylesheet" href="sidepanel.css">
+</head>
+<body>
+  <div class="app">
+    <header class="app-header">
+      <div class="header-left">
+        <div class="brand-badge">
+          <svg class="brand-icon" viewBox="0 0 64 64" fill="none" aria-hidden="true">
+            <rect x="2" y="2" width="60" height="60" rx="14.5" fill="#0144E9"/>
+            <rect x="10" y="11" width="16" height="42" rx="4" fill="#FFFFFF"/>
+            <rect x="30" y="11" width="24" height="17" rx="4" fill="#FDC81C"/>
+            <rect x="30" y="32" width="24" height="21" rx="4" fill="#FFFFFF"/>
+          </svg>
+          <span class="brand-title">窗口排版控制台</span>
+        </div>
+
+        <span class="header-divider"></span>
+
+        <div class="preset-controls" id="presetViewGroup">
+          <select id="presetSelect" class="select-control preset-select" title="切换排版方案"></select>
+          <button type="button" class="btn btn-subtle" id="btnPresetNew">+ 新建</button>
+          <button type="button" class="btn btn-subtle" id="btnPresetRename">重命名</button>
+          <button type="button" class="btn btn-subtle btn-danger-hover" id="btnPresetDelete">删除</button>
+        </div>
+
+        <div class="preset-rename-row hidden" id="presetRenameRow">
+          <input type="text" id="presetRenameInput" class="input-control" placeholder="输入方案名称">
+          <button type="button" class="btn btn-primary-soft" id="btnPresetRenameSave">确定</button>
+          <button type="button" class="btn btn-subtle" id="btnPresetRenameCancel">取消</button>
+        </div>
+      </div>
+
+      <div class="header-right">
+        <button type="button" class="btn btn-subtle" id="btnPresetCapture" title="把当前浏览器已打开的窗口和分页捕获为本方案容器">
+          从当前窗口捕获
+        </button>
+        <button type="button" class="btn btn-subtle" id="btnOpenIo" title="导出或导入 JSON 配置以便多 Profile 复用">
+          导入 / 导出
+        </button>
+      </div>
+    </header>
+
+    <div class="toast hidden" id="toastBanner" role="status" aria-live="polite"></div>
+
+    <div class="workspace-grid">
+      <!-- Left Fluid Workspace Column -->
+      <main class="canvas-col">
+        <!-- Section 1: Independent Slot Containers -->
+        <section class="section-card" id="independentSection">
+          <div class="section-header">
+            <div class="section-title">
+              <span>独立窗口</span>
+              <span class="count-pill" id="indCount">0</span>
+            </div>
+            <div class="section-actions">
+              <button type="button" class="btn btn-ghost" id="btnIndSelectAll">全选</button>
+              <button type="button" class="btn btn-ghost" id="btnIndSelectNone">全不选</button>
+              <button type="button" class="btn btn-subtle" id="btnIndBatch" title="批量粘贴网址或通过模板粘贴 ID">批量贴入</button>
+              <button type="button" class="btn btn-primary-soft" id="btnAddIndSlot">+ 添加分页</button>
+            </div>
+          </div>
+          <div class="drop-list" id="independentList" data-drop-target="independent"></div>
+        </section>
+
+        <!-- Section 2: Non-Independent Window Groups -->
+        <section class="section-card" id="groupsSection">
+          <div class="section-header">
+            <div class="section-title">
+              <span>非独立窗口组</span>
+              <span class="count-pill" id="groupCount">0组</span>
+            </div>
+            <div class="section-actions">
+              <button type="button" class="btn btn-ghost" id="btnAllIndependent">全独立</button>
+              <button type="button" class="btn btn-primary-soft" id="btnNewGroup">+ 新建组</button>
+            </div>
+          </div>
+          <div class="groups-list" id="groupsList"></div>
+        </section>
+      </main>
+
+      <!-- Right Fixed Inspector Sidebar -->
+      <aside class="inspector-col">
+        <div class="inspector-scroll">
+          <!-- Anchor Card -->
+          <div class="inspector-card anchor-card">
+            <div class="card-head">
+              <span class="card-title">
+                <span class="anchor-star">★</span> 基准窗口
+              </span>
+              <button type="button" class="btn btn-ghost btn-xs" id="btnReread" title="刷新上一个激活普通窗口的位置和尺寸">
+                重读
+              </button>
+            </div>
+
+            <div class="segmented-control" role="group" aria-label="基准模式">
+              <button type="button" class="seg-btn active" id="btnAnchorModeFollow">跟随激活窗</button>
+              <button type="button" class="seg-btn" id="btnAnchorModeLocked">锁定固定坐标</button>
+            </div>
+
+            <div id="anchorFollowBox" class="anchor-mode-box">
+              <div class="anchor-name" id="anchorLabel">未检测到普通窗口</div>
+              <div class="anchor-metrics-row" id="anchorMetrics">
+                <span class="metric-pill">位置 —, —</span>
+                <span class="metric-pill">尺寸 — × —</span>
+              </div>
+              <button type="button" class="btn btn-primary-soft btn-xs btn-full" id="btnLockAnchorBounds">
+                📌 锁定此窗口尺寸为固定基准
+              </button>
+            </div>
+
+            <div id="anchorLockedBox" class="anchor-mode-box hidden">
+              <div class="locked-bounds-grid">
+                <label class="bound-field"><span>X</span><input type="number" id="lockX" class="input-control"></label>
+                <label class="bound-field"><span>Y</span><input type="number" id="lockY" class="input-control"></label>
+                <label class="bound-field"><span>宽</span><input type="number" id="lockW" class="input-control" min="200"></label>
+                <label class="bound-field"><span>高</span><input type="number" id="lockH" class="input-control" min="150"></label>
+              </div>
+              <button type="button" class="btn btn-primary-soft btn-xs btn-full" id="btnUpdateLockedFromActive">
+                📌 从上一激活窗读取并更新
+              </button>
+            </div>
+          </div>
+
+          <!-- Minimap Preview Card -->
+          <div class="inspector-card">
+            <div class="card-head">
+              <span class="card-title">
+                排版预览 <span class="monitor-meta" id="monitorMeta">—</span>
+              </span>
+              <span class="overflow-badge hidden" id="overflowBadge"></span>
+            </div>
+            <div class="minimap-wrap">
+              <div class="minimap-canvas" id="minimapCanvas"></div>
+            </div>
+          </div>
+
+          <!-- Settings Card -->
+          <div class="inspector-card">
+            <div class="card-head">
+              <span class="card-title">排版参数</span>
+            </div>
+
+            <div class="form-rows">
+              <label class="form-row">
+                <span class="form-label">窗口间距</span>
+                <span class="form-control-inline">
+                  <input type="number" id="optGap" class="input-control input-num" min="-20" max="60" step="2" value="0">
+                  <span class="unit">px</span>
+                </span>
+              </label>
+
+              <label class="form-row">
+                <span class="form-label">换行对齐</span>
+                <select id="optWrapMode" class="select-control">
+                  <option value="anchor">对齐基准左缘</option>
+                  <option value="screenLeft">贴屏幕最左侧</option>
+                </select>
+              </label>
+
+            </div>
+
+            <div class="switch-list">
+              <label class="switch-row" title="自动补偿 Windows 10/11 约 7px 的隐形窗口边框阴影">
+                <span class="switch-label">Windows 无缝边框补偿</span>
+                <span class="toggle-switch">
+                  <input type="checkbox" id="optWinBorderComp" checked>
+                  <span class="toggle-track"></span>
+                </span>
+              </label>
+
+              <label class="switch-row" title="若上一个激活窗口是空白新标签页，直接在其内部打开第1项">
+                <span class="switch-label">空白基准窗口直接复用</span>
+                <span class="toggle-switch">
+                  <input type="checkbox" id="optReuseBlankAnchor" checked>
+                  <span class="toggle-track"></span>
+                </span>
+              </label>
+
+              <label class="switch-row" title="排版时将未勾选参与排版的其余普通窗口自动最小化">
+                <span class="switch-label">未勾选窗口自动最小化</span>
+                <span class="toggle-switch">
+                  <input type="checkbox" id="optMinimizeUnselected">
+                  <span class="toggle-track"></span>
+                </span>
+              </label>
+
+              <details class="advanced-opt-fold">
+                <summary class="advanced-opt-summary">高级选项</summary>
+                <label class="switch-row advanced-opt-row" title="默认仅放行 http/https/about:blank/扩展页与本机 file:///；开启后允许 chrome:// 等其他协议（仍永久拦截脚本及崩溃类地址）">
+                  <span class="switch-label">允许非常规协议链接</span>
+                  <span class="toggle-switch">
+                    <input type="checkbox" id="optAllowExtendedUrlSchemes">
+                    <span class="toggle-track"></span>
+                  </span>
+                </label>
+              </details>
+            </div>
+          </div>
+        </div>
+
+        <footer class="inspector-footer">
+          <button type="button" class="btn btn-primary btn-cta" id="btnExecuteLayout">
+            <span>▶ 执行现有配置进行排版</span>
+            <kbd class="kbd-pill">Alt+Shift+L</kbd>
+          </button>
+          <div class="secondary-actions">
+            <button type="button" class="btn btn-subtle" id="btnAlignOnly" title="不重开或导航页面，直接把已绑定窗口对齐基准 (Alt+Shift+A)">
+              仅对齐
+            </button>
+            <button type="button" class="btn btn-subtle" id="btnMergeAll" title="将当前 Profile 所有普通窗口收拢合并回一个窗口">
+              合回单窗
+            </button>
+          </div>
+        </footer>
+      </aside>
+    </div>
+  </div>
+
+  <!-- Modal 1: Batch Paste / URL Template -->
+  <div class="modal-backdrop hidden" id="batchModal" role="dialog" aria-modal="true" aria-labelledby="batchModalTitle">
+    <div class="modal-card batch-modal-card">
+      <div class="modal-header batch-modal-header">
+        <div class="batch-header-copy">
+          <h2 class="modal-title" id="batchModalTitle">批量粘贴网址 / ID</h2>
+          <p class="batch-modal-subtitle">每行一条，支持直接从表格粘贴「名称 + 网址/ID」两列</p>
+        </div>
+        <button type="button" class="btn btn-icon" id="btnBatchClose" aria-label="关闭">×</button>
+      </div>
+
+      <div class="modal-body batch-modal-body">
+        <!-- Zone 1: Input Mode, Template & Source Content -->
+        <div class="batch-zone-card">
+          <div class="segmented-control batch-seg batch-mode-switch" role="group" aria-label="输入模式">
+            <button type="button" class="seg-btn active" id="btnBatchModePlain" aria-pressed="true">纯网址</button>
+            <button type="button" class="seg-btn" id="btnBatchModeTemplate" aria-pressed="false">按模板拼 ID</button>
+          </div>
+
+          <div class="batch-template-section hidden" id="batchTemplateSection">
+            <div class="batch-template-bar">
+              <select id="batchTemplateSelect" class="select-control template-select" title="选择链接模板"></select>
+              <span id="batchTemplateSummary" class="batch-template-summary mono"></span>
+              <button type="button" class="btn btn-subtle btn-xs" id="btnToggleTemplateMgr">管理模板</button>
+            </div>
+
+            <div class="template-manager-card hidden" id="batchTemplateManager">
+              <div class="template-manager-head">
+                <div class="template-manager-title-group">
+                  <span class="template-manager-title">模板编辑</span>
+                  <span class="tpl-save-pill" id="batchTemplateSaveState">已自动保存</span>
+                </div>
+                <div class="template-manager-actions">
+                  <button type="button" class="btn btn-primary-soft btn-xs" id="btnNewTemplate">+ 新建</button>
+                  <button type="button" class="btn btn-subtle btn-xs btn-danger-hover" id="btnDeleteTemplate">删除</button>
+                </div>
+              </div>
+
+              <div class="tpl-undo-bar hidden" id="batchTemplateUndoBar">
+                <span id="batchTemplateUndoText"></span>
+                <button type="button" class="tpl-undo-btn" id="btnUndoDeleteTemplate">撤销删除</button>
+              </div>
+
+              <div class="template-editor-fields" id="batchTemplateEditorFields">
+                <div class="tpl-field">
+                  <label class="tpl-field-label" for="batchTemplateName">模板名称</label>
+                  <input
+                    type="text"
+                    id="batchTemplateName"
+                    class="input-control"
+                    placeholder="例如：Messenger 小组"
+                  >
+                </div>
+                <div class="tpl-field">
+                  <div class="tpl-field-head">
+                    <label class="tpl-field-label" for="batchTemplateInput">链接规则</label>
+                    <button type="button" class="tpl-chip-btn" id="btnInsertTplId" title="在光标处插入 {id} 占位符">+ 插入 {id}</button>
+                  </div>
+                  <input
+                    type="text"
+                    id="batchTemplateInput"
+                    class="input-control mono"
+                    placeholder="例如：https://www.messenger.com/t/{id}"
+                  >
+                  <div class="tpl-live-test mono" id="batchTemplateLiveTest"></div>
+                </div>
+                <div class="tpl-field">
+                  <label class="tpl-field-label" for="batchTemplateNote">备注（可选）</label>
+                  <input
+                    type="text"
+                    id="batchTemplateNote"
+                    class="input-control"
+                    placeholder="例如：账号用途或分组说明"
+                  >
+                </div>
+              </div>
+              <div class="empty-hint hidden" id="batchTemplateEmptyHint">
+                暂无模板，点击上方「+ 新建」创建一个链接模板
+              </div>
+            </div>
+          </div>
+
+          <div class="modal-field-group batch-input-group">
+            <div class="batch-input-head">
+              <span class="field-caption" id="batchInputCaption">每行一个网址，直接粘贴即可（支持表格 <code>名称 + 网址</code>，<code>#</code> 开头为注释）</span>
+              <div class="batch-input-meta">
+                <span class="batch-count-pill hidden" id="batchInputCount"></span>
+                <button type="button" class="btn-text-xs hidden" id="btnBatchClear">清空</button>
+              </div>
+            </div>
+            <textarea
+              id="batchInputText"
+              class="textarea-control batch-textarea"
+              rows="5"
+              placeholder="例如：&#10;https://example.com&#10;客户A组	https://example.com/a&#10;github.com"
+            ></textarea>
+          </div>
+        </div>
+
+        <!-- Zone 2: Target, Write Strategy & Trim Extras (Common Region) -->
+        <div class="batch-write-card">
+          <div class="batch-options-bar">
+            <span class="batch-inline-label">写入到</span>
+            <select id="batchTargetSelect" class="select-control flex-1" aria-label="写入目标"></select>
+            <div class="segmented-control batch-seg batch-write-switch" role="group" aria-label="写入方式">
+              <button type="button" class="seg-btn active" id="btnBatchWriteReplace" aria-pressed="true">替换现有</button>
+              <button type="button" class="seg-btn" id="btnBatchWriteAppend" aria-pressed="false">追加末尾</button>
+            </div>
+          </div>
+
+          <div class="batch-trim-row hidden" id="batchTrimRow">
+            <label class="batch-trim-check">
+              <input type="checkbox" id="batchTrimExtras">
+              <span>同时删除多余旧窗口</span>
+            </label>
+            <span class="batch-trim-hint" id="batchTrimHint"></span>
+          </div>
+        </div>
+
+        <!-- Zone 3: Structured Live Preview -->
+        <div class="batch-preview" id="batchPreview">粘贴内容后这里会实时预览解析结果</div>
+      </div>
+
+      <div class="modal-footer modal-footer-split">
+        <span class="modal-shortcut-hint"><kbd class="batch-kbd">Ctrl</kbd>+<kbd class="batch-kbd">Enter</kbd> 快速写入</span>
+        <div class="modal-footer-actions">
+          <button type="button" class="btn btn-subtle" id="btnBatchCancel">取消</button>
+          <button type="button" class="btn btn-primary" id="btnBatchApply">替换写入</button>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <!-- Modal 2: JSON Export / Import -->
+  <div class="modal-backdrop hidden" id="ioModal" role="dialog" aria-modal="true" aria-labelledby="ioModalTitle">
+    <div class="modal-card">
+      <div class="modal-header">
+        <h2 class="modal-title" id="ioModalTitle">配置导入 / 导出（多 Profile 复用）</h2>
+        <button type="button" class="btn btn-icon" id="btnIoClose" aria-label="关闭">×</button>
+      </div>
+
+      <div class="modal-body">
+        <div class="modal-row">
+          <button type="button" class="btn btn-primary-soft" id="btnIoCopy">复制 JSON</button>
+          <button type="button" class="btn btn-subtle" id="btnIoDownload">下载 .json 文件</button>
+          <label class="btn btn-subtle file-btn">
+            从文件读取
+            <input type="file" id="ioFileInput" accept=".json,application/json" hidden>
+          </label>
+        </div>
+
+        <textarea
+          id="ioJsonText"
+          class="textarea-control mono-textarea"
+          rows="10"
+          placeholder="这里显示当前全部方案与模板的 JSON 配置，也可粘贴其他 Profile 的 JSON 后覆盖导入"
+        ></textarea>
+      </div>
+
+      <div class="modal-footer">
+        <button type="button" class="btn btn-subtle" id="btnIoCancel">取消</button>
+        <button type="button" class="btn btn-primary" id="btnIoApply">覆盖导入配置</button>
+      </div>
+    </div>
+  </div>
+
+  <script type="module" src="sidepanel.js"></script>
+</body>
+</html>

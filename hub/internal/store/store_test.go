@@ -75,3 +75,24 @@ func TestStorePersistsGlobalOnlyV3AndIgnoresLegacyZones(t *testing.T) {
 		t.Fatalf("rewritten v3 file must drop legacy zones field: %s", string(rewritten))
 	}
 }
+
+func TestTokenStoreEnforcesMaxPairedTokensCap(t *testing.T) {
+	tsPath := filepath.Join(t.TempDir(), "hub-paired-tokens.json")
+	ts, err := LoadTokenStore(tsPath)
+	if err != nil {
+		t.Fatalf("LoadTokenStore failed: %v", err)
+	}
+	tok := strings.Repeat("a", 64)
+	for i := 0; i < MaxPairedTokens; i++ {
+		uid := "prof-" + string(rune(i/100+'0')) + string(rune((i/10)%10+'0')) + string(rune(i%10+'0'))
+		if err := ts.Set(uid, tok); err != nil {
+			t.Fatalf("Set(%d) unexpected error: %v", i, err)
+		}
+	}
+	if err := ts.Set("prof-000", strings.Repeat("b", 64)); err != nil {
+		t.Fatalf("updating existing UID should succeed, got: %v", err)
+	}
+	if err := ts.Set("prof-overflow", tok); err == nil {
+		t.Fatalf("expected error when exceeding MaxPairedTokens (%d)", MaxPairedTokens)
+	}
+}

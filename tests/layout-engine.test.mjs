@@ -4,11 +4,16 @@ import {
   STORAGE_KEYS,
   findDisplayForBounds,
   computeAlignedPositions,
+  computeGridPositions,
+  planDefaultRule,
   normalizeUrl,
   normCompareUrl,
   parseUrlLines,
   isBlankNewTabUrl,
   expandBatchEntries,
+  expandBatchEntriesDetailed,
+  resolveBatchReplacementName,
+  getEditableTemplates,
   isSlotUrlDirty,
   buildWorkspaceCarriers,
   createDefaultWorkspace,
@@ -17,7 +22,7 @@ import {
   resolveLayoutPlanSlots,
   resolveAlignOnlyParams,
   validateAndNormalizeWorkspaceImport
-} from '../extension/layout-engine.js';
+} from '../extension/core/layout-engine.js';
 
 test('computeAlignedPositions tiles horizontally and wraps to anchor.left or screenLeft without border comp', () => {
   const workArea = { left: 0, top: 0, width: 1920, height: 1040 };
@@ -133,11 +138,11 @@ test('findDisplayForBounds selects matching monitor including negative-coordinat
 });
 
 test('STORAGE_KEYS and createDefaultWorkspace expose consistent schema and template notes', () => {
-  assert.equal(STORAGE_KEYS.WORKSPACE, 'tiler_workspace_v2');
+  assert.equal(STORAGE_KEYS.WORKSPACE, 'tiler_workspace_v3');
   assert.equal(STORAGE_KEYS.BINDINGS, 'slot_bindings_v2');
 
   const ws = createDefaultWorkspace();
-  assert.equal(ws.version, 2);
+  assert.equal(ws.version, 3);
   assert.equal(ws.urlTemplates.length, 2);
   assert.equal(ws.urlTemplates[0].note, '');
   assert.equal(ws.urlTemplates[1].note, '');
@@ -151,6 +156,26 @@ test('normalizeUrl and parseUrlLines handle schemes, localhost, IPv4, blanks, an
   assert.equal(normalizeUrl('localhost:3000/app'), 'http://localhost:3000/app');
   assert.equal(normalizeUrl('127.0.0.1:8080'), 'http://127.0.0.1:8080');
   assert.equal(normalizeUrl('about:blank'), 'about:blank');
+  assert.equal(normalizeUrl('javascript:alert(1)'), null);
+  assert.equal(normalizeUrl('javascript://%0aalert(1)'), null);
+  assert.equal(normalizeUrl('vbscript:msgbox(1)'), null);
+  assert.equal(normalizeUrl('data:text/html,<script>alert(1)</script>'), null);
+  assert.equal(normalizeUrl('\x00javascript:alert(1)'), null);
+  assert.equal(normalizeUrl('java\tscript:alert(1)'), null);
+  assert.equal(normalizeUrl('blob:https://example.com/123'), null);
+  assert.equal(normalizeUrl('filesystem:https://example.com/temporary/a'), null);
+  assert.equal(normalizeUrl('chrome-extension://biinkenmgbklndlhpdmgjeohmjkljfmp/ui/sidepanel.html'), 'chrome-extension://biinkenmgbklndlhpdmgjeohmjkljfmp/ui/sidepanel.html');
+  assert.equal(normalizeUrl('file:///C:/Users/demo/index.html'), 'file:///C:/Users/demo/index.html');
+  assert.equal(normalizeUrl('file://localhost/Users/demo/index.html'), 'file://localhost/Users/demo/index.html');
+  assert.equal(normalizeUrl('file://10.0.0.1/share/secret.txt'), null);
+  assert.equal(normalizeUrl('file:////10.0.0.1/share/secret.txt'), null);
+  assert.equal(normalizeUrl('file:///\\10.0.0.1\\share\\secret.txt'), null);
+  assert.equal(normalizeUrl('file://localhost//10.0.0.1/share/secret.txt'), null);
+  assert.equal(normalizeUrl('chrome://settings'), null);
+  assert.equal(normalizeUrl('search-ms:query=test'), null);
+  assert.equal(normalizeUrl('chrome://settings', { allowExtendedSchemes: true }), 'chrome://settings');
+  assert.equal(normalizeUrl('chrome://restart', { allowExtendedSchemes: true }), null);
+  assert.equal(normalizeUrl('chrome://crash', { allowExtendedSchemes: true }), null);
 
   const parsed = parseUrlLines('\n# header\ngithub.com\n  http://192.168.1.10 \n\n');
   assert.deepEqual(parsed, ['https://github.com', 'http://192.168.1.10']);
@@ -172,19 +197,11 @@ test('isBlankNewTabUrl strictly identifies blank and browser newtab pages withou
 
 test('resolveAlignOnlyParams handles followActive, unchecked anchor, and lockedBounds consistently', () => {
   const preset = {
-    anchorMode: 'followActive',
-    lockedAnchorBounds: { left: 10, top: 20, width: 500, height: 400 },
-    independentSlots: [
-      { id: 's1', name: '独立1', url: 'https://a.com', selected: true },
-      { id: 's2', name: '独立2', url: 'https://b.com', selected: true }
-    ],
-    groups: [
-      {
-        id: 'g1',
-        name: '未选组',
-        selected: false,
-        slots: [{ id: 'gs1', name: '主窗口', url: 'https://main.com' }]
-      }
+    defaultRule: { name: '', anchor: { type: 'followActive' }, strategy: { type: 'tile', tile: { gap: 0, wrapMode: 'anchor' } } },
+    carriers: [
+      { id: 'g1', name: '未选组', selected: false, tabs: [{ id: 'gs1', name: '主窗口', url: 'https://main.com' }] },
+      { id: 's1', name: '独立1', selected: true, tabs: [{ id: 's1', name: '独立1', url: 'https://a.com' }] },
+      { id: 's2', name: '独立2', selected: true, tabs: [{ id: 's2', name: '独立2', url: 'https://b.com' }] }
     ]
   };
   const bindings = {
@@ -224,7 +241,7 @@ test('resolveAlignOnlyParams handles followActive, unchecked anchor, and lockedB
 
   // lockedBounds mode -> supplies override and excludes external anchor
   const lockedRes = resolveAlignOnlyParams({
-    preset: { ...preset, anchorMode: 'lockedBounds' },
+    preset: { ...preset, defaultRule: { name: '', anchor: { type: 'fixedRect', fixedRect: { left: 10, top: 20, width: 500, height: 400 } }, strategy: { type: 'tile', tile: { gap: 0, wrapMode: 'anchor' } } } },
     bindings,
     liveTabWindowMap,
     anchorWindowId: 999,
@@ -276,45 +293,51 @@ test('isSlotUrlDirty detects URL edits on bound slots accurately', () => {
   );
 });
 
-test('buildWorkspaceCarriers orders groups and independent slots and skips empty groups', () => {
+test('buildWorkspaceCarriers returns unified carriers in exact order and skips empty carriers', () => {
   const preset = {
-    independentSlots: [{ id: 's1', name: '独立1', url: 'https://a.com', selected: true }],
-    groups: [
-      { id: 'g1', name: '组1', selected: true, slots: [{ id: 'gs1', name: '页1', url: 'https://b.com' }] },
-      { id: 'g2', name: '空组', selected: true, slots: [] }
+    carriers: [
+      { id: 'g1', name: '组1', selected: true, tabs: [{ id: 'gs1', name: '页1', url: 'https://b.com' }, { id: 'gs2', name: '页2', url: 'https://c.com' }] },
+      { id: 'g2', name: '空组', selected: true, tabs: [] },
+      { id: 's1', name: '独立1', selected: true, tabs: [{ id: 's1', name: '独立1', url: 'https://a.com' }] }
     ]
   };
 
-  const grpFirst = buildWorkspaceCarriers(preset, 'groupsFirst');
-  assert.equal(grpFirst.length, 2);
-  assert.equal(grpFirst[0].key, 'grp-g1');
-  assert.equal(grpFirst[1].key, 'ind-s1');
-
-  const indFirst = buildWorkspaceCarriers(preset, 'independentFirst');
-  assert.equal(indFirst[0].key, 'ind-s1');
-  assert.equal(indFirst[1].key, 'grp-g1');
+  const carriers = buildWorkspaceCarriers(preset);
+  assert.equal(carriers.length, 2);
+  assert.equal(carriers[0].key, 'g1');
+  assert.equal(carriers[0].kind, 'group');
+  assert.equal(carriers[1].key, 's1');
+  assert.equal(carriers[1].kind, 'independent');
 });
 
-test('validateAndNormalizeWorkspaceImport validates JSON and strips runtime fields', () => {
+test('validateAndNormalizeWorkspaceImport validates JSON and strips runtime fields while preserving ext', () => {
   const raw = JSON.stringify({
+    version: 3,
     presets: [
       {
         id: 'p1',
         name: '跨境小组',
-        independentSlots: [{ id: 's1', name: '组1', url: 'https://example.com', tabId: 999 }],
-        groups: []
+        carriers: [{ id: 'c1', name: '组1', selected: true, tabs: [{ id: 's1', name: '组1', url: 'https://example.com', tabId: 999 }], ext: { hub: { rank: '11' } } }]
       }
     ],
     activePresetId: 'p1'
   });
 
   const normalized = validateAndNormalizeWorkspaceImport(raw);
-  assert.equal(normalized.version, 2);
-  assert.equal(normalized.presets[0].independentSlots[0].tabId, undefined);
+  assert.equal(normalized.version, 3);
+  assert.equal(normalized.presets[0].carriers[0].tabs[0].tabId, undefined);
+  assert.equal(normalized.presets[0].carriers[0].ext.hub.rank, '11');
   assert.equal(normalized.urlTemplates.length, 2);
 
   assert.throws(() => validateAndNormalizeWorkspaceImport('{bad json'), /JSON/);
   assert.throws(() => validateAndNormalizeWorkspaceImport({ presets: [] }), /presets/);
+});
+
+test('validateAndNormalizeWorkspaceImport rejects legacy and unversioned backups', () => {
+  const presets = [{ id: 'p1', independentSlots: [{ id: 's1', url: 'https://example.com' }] }];
+  assert.throws(() => validateAndNormalizeWorkspaceImport({ version: 2, presets }), /不支持导入 v2.*v3/);
+  assert.throws(() => validateAndNormalizeWorkspaceImport({ version: 4, presets }), /不支持导入 v4.*v3/);
+  assert.throws(() => validateAndNormalizeWorkspaceImport({ presets }), /缺少有效的版本号/);
 });
 
 test('resolveLayoutPlanSlots excludes unchecked groups even when they host the anchor window', () => {
@@ -469,33 +492,35 @@ test('resolveLayoutPlanSlots lockedBounds mode keeps order and ignores external 
   assert.equal(resBlank.keepExternalAnchor, false);
 });
 
-test('validateAndNormalizeWorkspaceImport preserves anchorMode, lockedAnchorBounds, and template notes', () => {
-  const parsed = validateAndNormalizeWorkspaceImport({
+test('validateAndNormalizeWorkspaceImport preserves defaultRule and template notes', () => {
+  const raw = {
+    version: 3,
     presets: [
       {
-        id: 'p1',
+        id: 'p-locked',
         name: '锁定方案',
-        anchorMode: 'lockedBounds',
-        lockedAnchorBounds: { left: -7, top: 0, width: 654, height: 520 },
-        independentSlots: [],
-        groups: []
+        defaultRule: {
+          name: '',
+          anchor: { type: 'fixedRect', fixedRect: { left: -7, top: 0, width: 654, height: 520 } },
+          strategy: { type: 'tile', tile: { gap: 0, wrapMode: 'anchor' } }
+        },
+        carriers: []
       }
     ],
+    activePresetId: 'p-locked',
     urlTemplates: [
-      { id: 't1', name: 'FB 群组', pattern: 'https://www.messenger.com/t/{id}', note: '东南亚客服号' },
-      { id: 't2', name: '无备注', pattern: 'https://example.com/{id}' }
+      { id: 'tpl-1', name: 'A', pattern: 'https://a.com/{id}', note: '账号1常用模板' }
     ]
-  });
-
-  assert.equal(parsed.presets[0].anchorMode, 'lockedBounds');
-  assert.deepEqual(parsed.presets[0].lockedAnchorBounds, {
+  };
+  const parsed = validateAndNormalizeWorkspaceImport(raw);
+  assert.equal(parsed.presets[0].defaultRule.anchor.type, 'fixedRect');
+  assert.deepEqual(parsed.presets[0].defaultRule.anchor.fixedRect, {
     left: -7,
     top: 0,
     width: 654,
     height: 520
   });
-  assert.equal(parsed.urlTemplates[0].note, '东南亚客服号');
-  assert.equal(parsed.urlTemplates[1].note, '');
+  assert.equal(parsed.urlTemplates[0].note, '账号1常用模板');
 });
 
 test('resolveLayoutPlanSlots respects lockedBounds and followActive rules for unchecked groups', () => {
@@ -665,4 +690,172 @@ test('autoRebindSlotsByUrl separates distinct query params while ignoring tracki
   const rebound = autoRebindSlotsByUrl({ carriers, bindings: {}, liveTabs });
   assert.equal(rebound.sa, undefined);
   assert.equal(rebound.st?.tabId, 102);
+});
+
+test('same-name display fingerprints prefer exact dimensions and use the saved index for ties', () => {
+  const displays = [
+    { name: 'Primary', isPrimary: true, workArea: { left: 0, top: 0, width: 1920, height: 1040 } },
+    { name: 'Dell', workArea: { left: 1920, top: 0, width: 2560, height: 1400 } },
+    { name: 'Dell', workArea: { left: 4480, top: 0, width: 2560, height: 1360 } }
+  ];
+  const display = { label: 'Dell (2560×1360)', width: 2560, height: 1360, fallbackIndex: 1 };
+  const rule = {
+    anchor: { type: 'monitorArea', monitorArea: { display, areaPreset: 'full' } },
+    strategy: { type: 'grid', grid: { cols: 1, rows: 1 } }
+  };
+  const firstLeft = () => planDefaultRule({ rule, displays, count: 1, winBorderComp: false }).rects[0].left;
+  assert.equal(firstLeft(), 4480);
+  displays[1].workArea.height = 1360;
+  display.fallbackIndex = 2;
+  assert.equal(firstLeft(), 4480);
+});
+
+test('computeGridPositions enforces 200x150 cell minimum without overlapping columns on dense grids', () => {
+  const rects = computeGridPositions({
+    bounds: { left: 0, top: 0, width: 1920, height: 1040 },
+    cols: 12,
+    rows: 12,
+    count: 24,
+    gap: 0,
+    winBorderComp: false
+  });
+  assert.equal(rects[0].width, 200);
+  assert.equal(rects[0].height, 150);
+  assert.ok(rects[1].left >= rects[0].left + rects[0].width, 'column 2 must not overlap column 1');
+});
+
+test('dense grid overflow uses physical capacity and cascades inside the display', () => {
+  const bounds = { left: -1920, top: 48, width: 1920, height: 1040 };
+  for (const [gap, cols, rows, winBorderComp] of [
+    [0, 9, 6, false], [60, 7, 5, false], [-20, 10, 7, false], [0, 10, 7, true]
+  ]) {
+    const rects = computeGridPositions({ bounds, cols: 12, rows: 12, count: 144, gap, winBorderComp });
+    const tol = winBorderComp ? 7 : 0;
+    assert.equal(rects.length, 144);
+    assert.equal(rects[cols].left, bounds.left - tol);
+    assert.equal(rects[cols].top, bounds.top + 150 - tol + gap);
+    assert.equal(rects[cols * rows].left, bounds.left - tol + 28);
+    assert.equal(rects[cols * rows].top, bounds.top + 28);
+    for (const [i, r] of rects.entries()) {
+      assert.equal(r.overflowed, i >= cols * rows);
+      assert.equal(r.width, 200);
+      assert.equal(r.height, 150);
+      assert.ok(r.left >= bounds.left - tol && r.top >= bounds.top);
+      assert.ok(r.left + r.width <= bounds.left + bounds.width + tol);
+      assert.ok(r.top + r.height <= bounds.top + bounds.height + tol);
+    }
+  }
+});
+
+test('planDefaultRule clamps completely off-screen followActive anchor bounds back into work area', () => {
+  const displays = [
+    {
+      isPrimary: true,
+      name: '\\\\.\\DISPLAY1',
+      bounds: { left: 0, top: 0, width: 1920, height: 1080 },
+      workArea: { left: 0, top: 0, width: 1920, height: 1040 }
+    }
+  ];
+  const { rects } = planDefaultRule({
+    rule: {
+      name: '',
+      anchor: { type: 'followActive' },
+      strategy: { type: 'tile', tile: { gap: 0, wrapMode: 'anchor' } }
+    },
+    displays,
+    activeBounds: { left: -32000, top: -32000, width: 640, height: 520 },
+    count: 2,
+    winBorderComp: false
+  });
+  assert.equal(rects[0].left, 0);
+  assert.equal(rects[0].top, 0);
+  assert.equal(rects[1].left, 640);
+});
+
+test('expandBatchEntriesDetailed tracks explicitName and splits Name,https://... without breaking URLs with commas', () => {
+  const plain = expandBatchEntriesDetailed(
+    '客户A,https://example.com/a,b\nhttps://example.com/x,y\n客户B\tgithub.com\n',
+    ''
+  );
+  assert.deepEqual(plain, [
+    { name: '客户A', url: 'https://example.com/a,b', explicitName: true },
+    { name: 'example.com', url: 'https://example.com/x,y', explicitName: false },
+    { name: '客户B', url: 'https://github.com', explicitName: true }
+  ]);
+
+  const withTpl = expandBatchEntriesDetailed(
+    '1000112233\nhttps://direct.example.com/foo\n',
+    'https://www.messenger.com/t/{id}'
+  );
+  assert.deepEqual(withTpl, [
+    { name: '1000112233', url: 'https://www.messenger.com/t/1000112233', explicitName: false },
+    { name: 'direct.example.com', url: 'https://direct.example.com/foo', explicitName: false }
+  ]);
+});
+
+test('resolveBatchReplacementName updates auto-generated names and preserves custom names unless explicit', () => {
+  const bareEntry = { name: 'example.org', url: 'https://example.org', explicitName: false };
+  const explicitEntry = { name: '新客户', url: 'https://example.org', explicitName: true };
+
+  // Auto / placeholder names follow the new entry
+  assert.equal(resolveBatchReplacementName('', 'https://old.com', bareEntry), 'example.org');
+  assert.equal(resolveBatchReplacementName('分页 1', 'https://old.com', bareEntry), 'example.org');
+  assert.equal(resolveBatchReplacementName('窗口 2', 'https://old.com', bareEntry), 'example.org');
+  assert.equal(resolveBatchReplacementName('github.com', 'https://github.com/a', bareEntry), 'example.org');
+  assert.equal(
+    resolveBatchReplacementName('1000112233', 'https://www.messenger.com/t/1000112233', bareEntry),
+    'example.org'
+  );
+
+  // Custom names are preserved when pasting bare URLs/IDs, and overwritten when pasting two columns
+  assert.equal(resolveBatchReplacementName('主号客服', 'https://old.com', bareEntry), '主号客服');
+  assert.equal(resolveBatchReplacementName('主号客服', 'https://old.com', explicitEntry), '新客户');
+});
+
+test('getEditableTemplates filters legacy empty tpl-plain while keeping usable and newly created templates', () => {
+  const filtered = getEditableTemplates([
+    { id: 'tpl-plain', name: '纯网址（无模板）', pattern: '', note: '' },
+    { id: 'tpl-messenger', name: 'Messenger 小组', pattern: 'https://www.messenger.com/t/{id}', note: '' },
+    { id: 'tpl-new', name: '新模板', pattern: '', note: '' }
+  ]);
+  assert.deepEqual(filtered.map((t) => t.id), ['tpl-messenger', 'tpl-new']);
+
+  // If legacy tpl-plain was edited by user to have a non-empty pattern, keep it editable
+  const editedPlain = getEditableTemplates([
+    { id: 'tpl-plain', name: '自定义', pattern: 'https://a.com/{id}', note: '' }
+  ]);
+  assert.deepEqual(editedPlain.map((t) => t.id), ['tpl-plain']);
+});
+
+test('normalizeUrl blocks multi-Chromium crash and quit internal URLs even with allowExtendedSchemes', () => {
+  for (const dangerous of [
+    'brave://crash',
+    'vivaldi://quit',
+    'opera://kill',
+    'chrome://memory-exhaust',
+    'edge://gpuhang',
+    'about:inducebrowsercrashforrealz'
+  ]) {
+    assert.equal(normalizeUrl(dangerous, { allowExtendedSchemes: true }), null, `should block ${dangerous}`);
+  }
+  assert.equal(normalizeUrl('chrome://settings', { allowExtendedSchemes: true }), 'chrome://settings');
+  assert.equal(normalizeUrl('chrome://settings', { allowExtendedSchemes: false }), null);
+});
+
+test('shared url-batch.js in extension and hub/frontend stay byte-for-byte identical', async () => {
+  const { readFile } = await import('node:fs/promises');
+  const extSrc = await readFile(new URL('../extension/core/url-batch.js', import.meta.url), 'utf8');
+  const hubSrc = await readFile(new URL('../hub/frontend/url-batch.js', import.meta.url), 'utf8');
+  assert.equal(hubSrc, extSrc);
+});
+
+test('validateAndNormalizeWorkspaceImport strips prototype-pollution keys from carrier.ext', () => {
+  const protoInjected = validateAndNormalizeWorkspaceImport(
+    '{"version":3,"activePresetId":"p1","presets":[{"id":"p1","name":"P","carriers":[{"id":"c1","name":"C","tabs":[{"id":"t1","name":"T","url":"https://example.com"}],"ext":{"__proto__":{"polluted":true},"constructor":{"bad":1},"prototype":{"bad":2},"hub":{"rank":"a0"}}}]}]}'
+  );
+  const ext = protoInjected.presets[0].carriers[0].ext;
+  assert.equal(Object.hasOwn(ext, '__proto__'), false);
+  assert.equal(Object.hasOwn(ext, 'constructor'), false);
+  assert.equal(Object.hasOwn(ext, 'prototype'), false);
+  assert.deepEqual(ext, { hub: { rank: 'a0' } });
 });

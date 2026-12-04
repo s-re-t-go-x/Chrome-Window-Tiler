@@ -3,11 +3,18 @@ package relay
 import (
 	"bytes"
 	"context"
+	"crypto/hmac"
+	"crypto/rand"
+	"crypto/sha256"
+	"crypto/subtle"
+	"encoding/hex"
 	"encoding/json"
 	"fmt"
 	"log"
 	"net"
 	"net/http"
+	"net/url"
+	"sort"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -23,6 +30,15 @@ const (
 	helloReadTimeout   = 5 * time.Second
 	wsReadTimeout      = 65 * time.Second
 	wsWriteTimeout     = 5 * time.Second
+	wsMaxPayloadBytes  = 8 << 20
+	maxProfiles        = 128
+	maxPendingPairs    = 64
+	maxUnauthConns     = 64
+	maxAuthAttempts    = 5
+	maxPairRequests    = 5
+	maxProfileUIDLen   = 128
+	maxAliasRunes      = 64
+	pairPendingTimeout = 5 * time.Minute
 )
 
 type CommandResult struct {
@@ -51,11 +67,14 @@ type ExtMessage struct {
 	Error              string                       `json:"error,omitempty"`
 	TS                 int64                        `json:"ts,omitempty"`
 	Reason             string                       `json:"reason,omitempty"`
+	Alias              string                       `json:"alias,omitempty"`
+	ClientNonce        string                       `json:"clientNonce,omitempty"`
+	AuthProof          string                       `json:"authProof,omitempty"`
 }
 
 // HubMessage represents messages pushed from the Hub to the Chrome extension over WebSocket.
 type HubMessage struct {
-	Type        string `json:"type"` // welcome | ping | command
+	Type        string `json:"type"` // auth_challenge | auth_ok | auth_required | pair_pending | pair_approved | pair_rejected | welcome | ping | command
 	ConnID      int64  `json:"connId,omitempty"`
 	Alias       string `json:"alias,omitempty"`
 	Color       string `json:"color,omitempty"`
@@ -63,6 +82,27 @@ type HubMessage struct {
 	CommandID   string `json:"commandId,omitempty"`
 	CommandType string `json:"commandType,omitempty"`
 	Payload     any    `json:"payload,omitempty"`
+	ServerNonce string `json:"serverNonce,omitempty"`
+	ServerProof string `json:"serverProof,omitempty"`
+	Token       string `json:"token,omitempty"`
+	Reason      string `json:"reason,omitempty"`
+}
+
+// AuthConfig enforces mutual HMAC authentication, Hub-approved pairing, and strict Origin allowlisting.
+type AuthConfig struct {
+	RequirePairing bool
+	AllowedOrigins []string
+	LookupToken    func(uid string) (string, bool)
+	ValidateToken  func(token string) bool
+	OnPairApproved func(uid, token string) error
+}
+
+type pendingPairConn struct {
+	uid           string
+	alias         string
+	requestedAt   int64
+	alreadyPaired bool
+	conn          *clientConn
 }
 
 type clientConn struct {
@@ -133,17 +173,27 @@ type Callbacks struct {
 
 // Server keeps strictly live in-memory profile sessions over WebSocket (zero disk persistence).
 type Server struct {
-	callbacks   Callbacks
-	gracePeriod time.Duration
+	callbacks      Callbacks
+	gracePeriod    time.Duration
+	requirePairing bool
+	allowedOrigins map[string]bool
+	lookupToken    func(uid string) (string, bool)
+	validateToken  func(token string) bool
+	onPairApproved func(uid, token string) error
 
 	mu             sync.RWMutex
 	clients        map[string]*clientConn
 	profiles       map[string]*model.LiveProfile
+	pendingPairs   map[string]*pendingPairConn
+	pairOpenUntil  int64
+	pairOpenTimer  *time.Timer
 	chromeDisplays []model.DisplayInfo
 	uidSlots       map[string]int
 	graceTimers    map[string]*time.Timer
 	pending        map[string]pendingEntry
+	events         []model.RelayEvent
 	seq            atomic.Int64
+	unauthConns    atomic.Int64
 
 	ln   net.Listener
 	srv  *http.Server
@@ -154,9 +204,10 @@ func NewServer(cb Callbacks) *Server {
 	return &Server{
 		callbacks:   cb,
 		gracePeriod: defaultGracePeriod,
-		clients:     make(map[string]*clientConn),
-		profiles:    make(map[string]*model.LiveProfile),
-		uidSlots:    make(map[string]int),
+		clients:      make(map[string]*clientConn),
+		profiles:     make(map[string]*model.LiveProfile),
+		pendingPairs: make(map[string]*pendingPairConn),
+		uidSlots:     make(map[string]int),
 		graceTimers: make(map[string]*time.Timer),
 		pending:     make(map[string]pendingEntry),
 	}
@@ -166,6 +217,244 @@ func (s *Server) SetGracePeriod(d time.Duration) {
 	s.mu.Lock()
 	s.gracePeriod = d
 	s.mu.Unlock()
+}
+
+func (s *Server) SetAuthConfig(cfg AuthConfig) {
+	s.mu.Lock()
+	s.requirePairing = cfg.RequirePairing
+	s.lookupToken = cfg.LookupToken
+	s.validateToken = cfg.ValidateToken
+	s.onPairApproved = cfg.OnPairApproved
+	if len(cfg.AllowedOrigins) > 0 {
+		s.allowedOrigins = make(map[string]bool, len(cfg.AllowedOrigins))
+		for _, o := range cfg.AllowedOrigins {
+			if trimmed := strings.TrimSpace(o); trimmed != "" {
+				s.allowedOrigins[trimmed] = true
+			}
+		}
+	} else {
+		s.allowedOrigins = nil
+	}
+	s.mu.Unlock()
+}
+
+func generateRandomHex(byteLen int) (string, error) {
+	b := make([]byte, byteLen)
+	if _, err := rand.Read(b); err != nil {
+		return "", err
+	}
+	return hex.EncodeToString(b), nil
+}
+
+func (s *Server) PendingPairsSnapshot() []model.PendingPair {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	if len(s.pendingPairs) == 0 {
+		return nil
+	}
+	out := make([]model.PendingPair, 0, len(s.pendingPairs))
+	for _, item := range s.pendingPairs {
+		out = append(out, model.PendingPair{
+			UID:           item.uid,
+			Alias:         item.alias,
+			RequestedAt:   item.requestedAt,
+			AlreadyPaired: item.alreadyPaired,
+		})
+	}
+	sort.Slice(out, func(i, j int) bool {
+		if out[i].RequestedAt != out[j].RequestedAt {
+			return out[i].RequestedAt < out[j].RequestedAt
+		}
+		return out[i].UID < out[j].UID
+	})
+	return out
+}
+
+func (s *Server) PairOpenUntil() int64 {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	if s.pairOpenUntil <= time.Now().UnixMilli() {
+		return 0
+	}
+	return s.pairOpenUntil
+}
+
+func (s *Server) SetPairOpenWindow(d time.Duration) int64 {
+	s.mu.Lock()
+	if s.pairOpenTimer != nil {
+		s.pairOpenTimer.Stop()
+		s.pairOpenTimer = nil
+	}
+	var until int64
+	if d > 0 {
+		until = time.Now().Add(d).UnixMilli()
+		s.pairOpenUntil = until
+		s.pairOpenTimer = time.AfterFunc(d+100*time.Millisecond, func() {
+			s.mu.Lock()
+			if s.pairOpenUntil <= time.Now().UnixMilli() {
+				s.pairOpenUntil = 0
+			}
+			s.pairOpenTimer = nil
+			s.mu.Unlock()
+			s.notifyChanged()
+		})
+	} else {
+		s.pairOpenUntil = 0
+	}
+	s.mu.Unlock()
+
+	if d > 0 {
+		_, _ = s.ApproveNewPendingPairs()
+	}
+	s.notifyChanged()
+	return until
+}
+
+func (s *Server) issuePairToken(uid string) (string, error) {
+	tok, err := generateRandomHex(32)
+	if err != nil {
+		return "", err
+	}
+	s.mu.RLock()
+	onApprove := s.onPairApproved
+	s.mu.RUnlock()
+	if onApprove != nil {
+		if err := onApprove(uid, tok); err != nil {
+			return "", err
+		}
+	}
+	return tok, nil
+}
+
+func (s *Server) ApproveNewPendingPairs() (int, error) {
+	s.mu.Lock()
+	entries := make([]*pendingPairConn, 0, len(s.pendingPairs))
+	for uid, entry := range s.pendingPairs {
+		if entry != nil && !entry.alreadyPaired {
+			entries = append(entries, entry)
+			delete(s.pendingPairs, uid)
+		}
+	}
+	s.mu.Unlock()
+
+	count := 0
+	var firstErr error
+	for _, entry := range entries {
+		tok, err := s.issuePairToken(entry.uid)
+		if err != nil {
+			if firstErr == nil {
+				firstErr = err
+			}
+			continue
+		}
+		entry.conn.enqueue(HubMessage{
+			Type:  "pair_approved",
+			Token: tok,
+		})
+		count++
+	}
+	if len(entries) > 0 {
+		s.notifyChanged()
+	}
+	return count, firstErr
+}
+
+func (s *Server) ResetPairedSessions() {
+	s.mu.Lock()
+	if s.pairOpenTimer != nil {
+		s.pairOpenTimer.Stop()
+		s.pairOpenTimer = nil
+	}
+	s.pairOpenUntil = 0
+	for uid, t := range s.graceTimers {
+		t.Stop()
+		delete(s.graceTimers, uid)
+	}
+	conns := make([]*clientConn, 0, len(s.clients)+len(s.pendingPairs))
+	for uid, c := range s.clients {
+		conns = append(conns, c)
+		s.failPendingForConnLocked(c.id, "已清空所有已配对凭据")
+		delete(s.clients, uid)
+	}
+	for uid, pending := range s.pendingPairs {
+		if pending != nil && pending.conn != nil {
+			conns = append(conns, pending.conn)
+		}
+		delete(s.pendingPairs, uid)
+	}
+	s.profiles = make(map[string]*model.LiveProfile)
+	s.chromeDisplays = nil
+	s.mu.Unlock()
+
+	for _, c := range conns {
+		c.close()
+	}
+	s.notifyChanged()
+}
+
+func (s *Server) ApproveAllPendingPairs() (int, error) {
+	s.mu.Lock()
+	entries := make([]*pendingPairConn, 0, len(s.pendingPairs))
+	for _, entry := range s.pendingPairs {
+		entries = append(entries, entry)
+	}
+	s.pendingPairs = make(map[string]*pendingPairConn)
+	s.mu.Unlock()
+
+	count := 0
+	var firstErr error
+	for _, entry := range entries {
+		tok, err := s.issuePairToken(entry.uid)
+		if err != nil {
+			if firstErr == nil {
+				firstErr = err
+			}
+			continue
+		}
+		entry.conn.enqueue(HubMessage{
+			Type:  "pair_approved",
+			Token: tok,
+		})
+		count++
+	}
+	if len(entries) > 0 {
+		s.notifyChanged()
+	}
+	return count, firstErr
+}
+
+func (s *Server) RejectAllPendingPairs() int {
+	s.mu.Lock()
+	entries := make([]*pendingPairConn, 0, len(s.pendingPairs))
+	for _, entry := range s.pendingPairs {
+		entries = append(entries, entry)
+	}
+	s.pendingPairs = make(map[string]*pendingPairConn)
+	s.mu.Unlock()
+
+	for _, entry := range entries {
+		entry.conn.enqueue(HubMessage{Type: "pair_rejected"})
+		go func(c *clientConn) {
+			time.Sleep(80 * time.Millisecond)
+			c.close()
+		}(entry.conn)
+	}
+	if len(entries) > 0 {
+		s.notifyChanged()
+	}
+	return len(entries)
+}
+
+func computeHMACProof(token, label, nonce string) string {
+	mac := hmac.New(sha256.New, []byte(token))
+	mac.Write([]byte(label))
+	mac.Write([]byte(":"))
+	mac.Write([]byte(nonce))
+	return hex.EncodeToString(mac.Sum(nil))
+}
+
+func constantTimeEqual(a, b string) bool {
+	return len(a) == len(b) && subtle.ConstantTimeCompare([]byte(a), []byte(b)) == 1
 }
 
 func (s *Server) Start(listenAddr string) (string, error) {
@@ -183,7 +472,12 @@ func (s *Server) Start(listenAddr string) (string, error) {
 
 	s.ln = ln
 	s.addr = ln.Addr().String()
-	s.srv = &http.Server{Handler: withCORS(mux)}
+	s.srv = &http.Server{
+		Handler:           s.withCORS(mux),
+		ReadHeaderTimeout: 5 * time.Second,
+		IdleTimeout:       60 * time.Second,
+		MaxHeaderBytes:    1 << 16,
+	}
 
 	go func() {
 		_ = s.srv.Serve(ln)
@@ -193,15 +487,26 @@ func (s *Server) Start(listenAddr string) (string, error) {
 
 func (s *Server) Stop(ctx context.Context) error {
 	s.mu.Lock()
+	if s.pairOpenTimer != nil {
+		s.pairOpenTimer.Stop()
+		s.pairOpenTimer = nil
+	}
+	s.pairOpenUntil = 0
 	for uid, t := range s.graceTimers {
 		t.Stop()
 		delete(s.graceTimers, uid)
 	}
-	conns := make([]*clientConn, 0, len(s.clients))
+	conns := make([]*clientConn, 0, len(s.clients)+len(s.pendingPairs))
 	for uid, c := range s.clients {
 		conns = append(conns, c)
 		s.failPendingForConnLocked(c.id, "总控台正在关闭")
 		delete(s.clients, uid)
+	}
+	for uid, pending := range s.pendingPairs {
+		if pending != nil && pending.conn != nil {
+			conns = append(conns, pending.conn)
+		}
+		delete(s.pendingPairs, uid)
 	}
 	s.mu.Unlock()
 
@@ -324,6 +629,9 @@ func (s *Server) SendCommand(ctx context.Context, profileUID, cmdType string, pa
 			return CommandResult{}, fmt.Errorf("Profile %s 连接已断开", profileUID)
 		}
 	case <-ctx.Done():
+		s.mu.Lock()
+		s.recordEventLocked("cmd_timeout", profileUID, client.id, fmt.Sprintf("%s: %v", cmdType, ctx.Err()))
+		s.mu.Unlock()
 		return CommandResult{}, ctx.Err()
 	}
 }
@@ -339,6 +647,32 @@ func (s *Server) failPendingForConnLocked(connID int64, reason string) {
 		}
 		delete(s.pending, cmdID)
 	}
+}
+
+const maxRelayEvents = 80
+
+func (s *Server) recordEventLocked(kind, uid string, connID int64, detail string) {
+	s.events = append(s.events, model.RelayEvent{
+		TS:         time.Now().UnixMilli(),
+		Kind:       kind,
+		ProfileUID: uid,
+		ConnID:     connID,
+		Detail:     detail,
+	})
+	if len(s.events) > maxRelayEvents {
+		s.events = append([]model.RelayEvent(nil), s.events[len(s.events)-maxRelayEvents:]...)
+	}
+}
+
+func (s *Server) RecentEvents() []model.RelayEvent {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	if len(s.events) == 0 {
+		return []model.RelayEvent{}
+	}
+	out := make([]model.RelayEvent, len(s.events))
+	copy(out, s.events)
+	return out
 }
 
 func (s *Server) slotForUIDLocked(uid string) int {
@@ -360,31 +694,59 @@ func isAllowedOrigin(origin string) bool {
 	if origin == "" {
 		return true
 	}
-	if strings.HasPrefix(origin, "chrome-extension://") {
-		return true
+	u, err := url.Parse(origin)
+	if err != nil || u.User != nil || u.Path != "" || u.RawQuery != "" || u.Fragment != "" {
+		return false
 	}
-	if origin == "http://127.0.0.1" || strings.HasPrefix(origin, "http://127.0.0.1:") {
-		return true
-	}
-	if origin == "http://localhost" || strings.HasPrefix(origin, "http://localhost:") {
-		return true
-	}
-	return false
+	return u.Scheme == "chrome-extension" && u.Host != "" && !strings.ContainsAny(u.Host, "/\\@")
 }
 
-func withCORS(next http.Handler) http.Handler {
+func (s *Server) isOriginPermitted(origin string) bool {
+	s.mu.RLock()
+	allowlist := s.allowedOrigins
+	s.mu.RUnlock()
+
+	if len(allowlist) > 0 {
+		if origin == "" {
+			return false
+		}
+		return allowlist[origin]
+	}
+	return isAllowedOrigin(origin)
+}
+
+func isAllowedLoopbackHost(hostHeader string) bool {
+	h := strings.TrimSpace(hostHeader)
+	if h == "" {
+		return false
+	}
+	host, _, err := net.SplitHostPort(h)
+	if err != nil {
+		host = strings.Trim(h, "[]")
+	}
+	host = strings.ToLower(host)
+	return host == "127.0.0.1" || host == "localhost" || host == "::1"
+}
+
+func (s *Server) withCORS(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("X-Content-Type-Options", "nosniff")
+		w.Header().Set("Cache-Control", "no-store")
+		if !isAllowedLoopbackHost(r.Host) {
+			http.Error(w, "forbidden host", http.StatusForbidden)
+			return
+		}
 		origin := r.Header.Get("Origin")
 		if origin != "" {
-			if !isAllowedOrigin(origin) {
+			if !s.isOriginPermitted(origin) {
 				http.Error(w, "forbidden origin", http.StatusForbidden)
 				return
 			}
 			w.Header().Set("Access-Control-Allow-Origin", origin)
 			w.Header().Set("Vary", "Origin")
+			w.Header().Set("Access-Control-Allow-Methods", "GET, POST, OPTIONS")
+			w.Header().Set("Access-Control-Allow-Headers", "Content-Type, X-Hub-Token")
 		}
-		w.Header().Set("Access-Control-Allow-Methods", "GET, POST, OPTIONS")
-		w.Header().Set("Access-Control-Allow-Headers", "Content-Type")
 		if r.Method == http.MethodOptions {
 			w.WriteHeader(http.StatusNoContent)
 			return
@@ -395,7 +757,7 @@ func withCORS(next http.Handler) http.Handler {
 
 func (s *Server) wsHandshake(_ *websocket.Config, r *http.Request) error {
 	origin := r.Header.Get("Origin")
-	if !isAllowedOrigin(origin) {
+	if !s.isOriginPermitted(origin) {
 		return fmt.Errorf("forbidden origin: %s", origin)
 	}
 	return nil
@@ -419,14 +781,76 @@ func (s *Server) handleHealth(w http.ResponseWriter, _ *http.Request) {
 	})
 }
 
-func (s *Server) handleShowWindow(w http.ResponseWriter, _ *http.Request) {
+func (s *Server) handleShowWindow(w http.ResponseWriter, r *http.Request) {
+	r.Body = http.MaxBytesReader(w, r.Body, 4096)
+	if !s.isOriginPermitted(r.Header.Get("Origin")) {
+		http.Error(w, "forbidden origin", http.StatusForbidden)
+		return
+	}
+	s.mu.RLock()
+	requirePairing := s.requirePairing
+	validateToken := s.validateToken
+	s.mu.RUnlock()
+	reqTok := strings.TrimSpace(r.Header.Get("X-Hub-Token"))
+	if requirePairing {
+		if reqTok == "" || validateToken == nil || !validateToken(reqTok) {
+			http.Error(w, "unauthorized", http.StatusUnauthorized)
+			return
+		}
+	}
 	if s.callbacks.OnShowWindow != nil {
 		s.callbacks.OnShowWindow()
 	}
 	writeJSON(w, http.StatusOK, map[string]bool{"ok": true})
 }
 
+func sanitizeProfileUID(raw string) (string, bool) {
+	u := strings.TrimSpace(raw)
+	if u == "" || len(u) > maxProfileUIDLen {
+		return "", false
+	}
+	for _, r := range u {
+		if r <= 0x20 || r == 0x7f {
+			return "", false
+		}
+	}
+	return u, true
+}
+
+func sanitizeAlias(raw string) string {
+	var b strings.Builder
+	runes := 0
+	for _, r := range strings.TrimSpace(raw) {
+		if r < 0x20 || r == 0x7f {
+			continue
+		}
+		if runes >= maxAliasRunes {
+			break
+		}
+		b.WriteRune(r)
+		runes++
+	}
+	return strings.TrimSpace(b.String())
+}
+
 func (s *Server) handleWS(ws *websocket.Conn) {
+	s.mu.RLock()
+	requirePairing := s.requirePairing
+	lookupToken := s.lookupToken
+	s.mu.RUnlock()
+
+	authenticated := !requirePairing
+	countedUnauth := false
+	if !authenticated {
+		if s.unauthConns.Add(1) > maxUnauthConns {
+			s.unauthConns.Add(-1)
+			_ = ws.Close()
+			return
+		}
+		countedUnauth = true
+	}
+
+	ws.MaxPayloadBytes = wsMaxPayloadBytes
 	connID := s.seq.Add(1)
 	conn := &clientConn{
 		id:    connID,
@@ -437,12 +861,34 @@ func (s *Server) handleWS(ws *websocket.Conn) {
 	go conn.writePump()
 
 	var (
-		uid     string
-		greeted bool
+		uid              string
+		authenticatedUID string
+		pendingPairUID   string
+		serverNonce      string
+		authAttempts     int
+		pairRequests     int
+		greeted          bool
+		pairDeadlineSet  bool
 	)
 
 	defer func() {
+		if countedUnauth {
+			s.unauthConns.Add(-1)
+			countedUnauth = false
+		}
 		conn.close()
+		if pendingPairUID != "" {
+			var removedPending bool
+			s.mu.Lock()
+			if cur, exists := s.pendingPairs[pendingPairUID]; exists && cur.conn.id == connID {
+				delete(s.pendingPairs, pendingPairUID)
+				removedPending = true
+			}
+			s.mu.Unlock()
+			if removedPending {
+				s.notifyChanged()
+			}
+		}
 		if !greeted || uid == "" {
 			return
 		}
@@ -459,12 +905,14 @@ func (s *Server) handleWS(ws *websocket.Conn) {
 				}
 				notifyImmediate = true
 				log.Printf("[relay] bye disconnect uid=%s conn=%d", uid, connID)
+				s.recordEventLocked("bye_disconnect", uid, connID, "")
 			} else {
 				grace := s.gracePeriod
 				if prevTimer, ok := s.graceTimers[uid]; ok {
 					prevTimer.Stop()
 				}
 				log.Printf("[relay] drop uid=%s conn=%d, starting %s grace", uid, connID, grace)
+				s.recordEventLocked("drop_grace_start", uid, connID, grace.String())
 				s.graceTimers[uid] = time.AfterFunc(grace, func() {
 					var expired bool
 					s.mu.Lock()
@@ -481,6 +929,9 @@ func (s *Server) handleWS(ws *websocket.Conn) {
 					s.mu.Unlock()
 					if expired {
 						log.Printf("[relay] grace expired uid=%s", uid)
+						s.mu.Lock()
+						s.recordEventLocked("grace_expired", uid, connID, "")
+						s.mu.Unlock()
 						s.notifyChanged()
 					}
 				})
@@ -493,24 +944,164 @@ func (s *Server) handleWS(ws *websocket.Conn) {
 		}
 	}()
 
-	_ = ws.SetReadDeadline(time.Now().Add(helloReadTimeout))
+	if !authenticated {
+		challengeBytes := make([]byte, 16)
+		if _, err := rand.Read(challengeBytes); err != nil {
+			return
+		}
+		serverNonce = hex.EncodeToString(challengeBytes)
+		conn.enqueue(HubMessage{
+			Type:        "auth_challenge",
+			ServerNonce: serverNonce,
+		})
+	}
+
+	authDeadline := time.Now().Add(helloReadTimeout)
+	_ = ws.SetReadDeadline(authDeadline)
 
 	for {
 		var msg ExtMessage
 		if err := websocket.JSON.Receive(ws, &msg); err != nil {
 			return
 		}
+
+		if !authenticated {
+			// Keep absolute pre-auth deadline so unauthenticated clients cannot extend lifetime via pong/noise.
+			_ = ws.SetReadDeadline(authDeadline)
+			if msg.Type == "pong" {
+				continue
+			}
+			if msg.Type == "pair_request" && requirePairing {
+				pairRequests++
+				if pairRequests > maxPairRequests {
+					return
+				}
+				reqUID, validUID := sanitizeProfileUID(msg.ProfileUID)
+				if !validUID {
+					return
+				}
+				reqAlias := sanitizeAlias(msg.Alias)
+				if reqAlias == "" {
+					short := reqUID
+					if len(short) > 6 {
+						short = short[len(short)-6:]
+					}
+					reqAlias = "新浏览器-" + short
+				}
+				alreadyPaired := false
+				if lookupToken != nil {
+					if existingTok, ok := lookupToken(reqUID); ok && existingTok != "" {
+						alreadyPaired = true
+					}
+				}
+				if s.PairOpenUntil() > 0 && !alreadyPaired {
+					tok, err := s.issuePairToken(reqUID)
+					if err != nil {
+						return
+					}
+					conn.enqueue(HubMessage{
+						Type:  "pair_approved",
+						Token: tok,
+					})
+					continue
+				}
+				s.mu.Lock()
+				if pendingPairUID != "" && pendingPairUID != reqUID {
+					if oldEntry, exists := s.pendingPairs[pendingPairUID]; exists && oldEntry.conn.id == connID {
+						delete(s.pendingPairs, pendingPairUID)
+					}
+				}
+				if _, exists := s.pendingPairs[reqUID]; !exists && len(s.pendingPairs) >= maxPendingPairs {
+					s.mu.Unlock()
+					return
+				}
+				if prev, exists := s.pendingPairs[reqUID]; exists && prev.conn.id != connID {
+					prev.conn.close()
+				}
+				s.pendingPairs[reqUID] = &pendingPairConn{
+					uid:           reqUID,
+					alias:         reqAlias,
+					requestedAt:   time.Now().UnixMilli(),
+					alreadyPaired: alreadyPaired,
+					conn:          conn,
+				}
+				s.mu.Unlock()
+				pendingPairUID = reqUID
+				if !pairDeadlineSet {
+					authDeadline = time.Now().Add(pairPendingTimeout)
+					_ = ws.SetReadDeadline(authDeadline)
+					pairDeadlineSet = true
+				}
+				conn.enqueue(HubMessage{Type: "pair_pending"})
+				s.notifyChanged()
+				continue
+			}
+
+			nonce := strings.TrimSpace(msg.ClientNonce)
+			if msg.Type != "auth" || len(nonce) < 16 || len(nonce) > 128 {
+				return
+			}
+			authAttempts++
+			if authAttempts > maxAuthAttempts {
+				return
+			}
+			reqUID, validUID := sanitizeProfileUID(msg.ProfileUID)
+			if !validUID || lookupToken == nil {
+				conn.enqueue(HubMessage{Type: "auth_required", Reason: "pairing_required"})
+				continue
+			}
+			expectedToken, ok := lookupToken(reqUID)
+			if !ok || expectedToken == "" {
+				conn.enqueue(HubMessage{Type: "auth_required", Reason: "pairing_required"})
+				continue
+			}
+			expectedProof := computeHMACProof(expectedToken, "ext-auth:"+serverNonce, nonce)
+			if !constantTimeEqual(strings.TrimSpace(msg.AuthProof), expectedProof) {
+				conn.enqueue(HubMessage{Type: "auth_required", Reason: "invalid_token"})
+				continue
+			}
+			boundUID := reqUID
+			authenticated = true
+			authenticatedUID = boundUID
+			if countedUnauth {
+				s.unauthConns.Add(-1)
+				countedUnauth = false
+			}
+			_ = ws.SetReadDeadline(time.Now().Add(wsReadTimeout))
+			if pendingPairUID != "" {
+				s.mu.Lock()
+				if cur, exists := s.pendingPairs[pendingPairUID]; exists && cur.conn.id == connID {
+					delete(s.pendingPairs, pendingPairUID)
+				}
+				s.mu.Unlock()
+				pendingPairUID = ""
+			}
+			conn.enqueue(HubMessage{
+				Type:        "auth_ok",
+				ServerProof: computeHMACProof(expectedToken, "hub-auth:"+serverNonce, nonce),
+			})
+			continue
+		}
+
 		_ = ws.SetReadDeadline(time.Now().Add(wsReadTimeout))
 
 		if !greeted {
-			if msg.Type != "hello" || strings.TrimSpace(msg.ProfileUID) == "" {
+			helloUID, validUID := sanitizeProfileUID(msg.ProfileUID)
+			if msg.Type != "hello" || !validUID {
 				return
 			}
-			uid = strings.TrimSpace(msg.ProfileUID)
+			uid = helloUID
+			if authenticatedUID != "" && uid != authenticatedUID {
+				return
+			}
 			conn.uid = uid
 			greeted = true
 
 			s.mu.Lock()
+			if _, exists := s.profiles[uid]; !exists && len(s.profiles) >= maxProfiles {
+				s.mu.Unlock()
+				return
+			}
 			recoveredFromGrace := false
 			if t, ok := s.graceTimers[uid]; ok {
 				t.Stop()
@@ -521,10 +1112,13 @@ func (s *Server) handleWS(ws *websocket.Conn) {
 				s.failPendingForConnLocked(prev.id, "连接已被新会话替换")
 				prev.close()
 				log.Printf("[relay] replaced uid=%s oldConn=%d newConn=%d", uid, prev.id, connID)
+				s.recordEventLocked("replaced", uid, connID, fmt.Sprintf("oldConn=%d", prev.id))
 			} else if recoveredFromGrace {
 				log.Printf("[relay] grace recovered uid=%s conn=%d", uid, connID)
+				s.recordEventLocked("grace_recovered", uid, connID, "")
 			} else {
 				log.Printf("[relay] hello uid=%s conn=%d displays=%d", uid, connID, len(msg.Displays))
+				s.recordEventLocked("hello", uid, connID, fmt.Sprintf("displays=%d", len(msg.Displays)))
 			}
 			s.clients[uid] = conn
 
@@ -538,7 +1132,7 @@ func (s *Server) handleWS(ws *websocket.Conn) {
 					ConnectedAt: time.Now().UnixMilli(),
 					Workspace:   model.DefaultWorkspace(),
 					Bindings:    map[string]model.SlotBinding{},
-					HubMeta:     model.HubMeta{Placements: map[string]model.CarrierPlacement{}},
+					HubMeta:     model.HubMeta{},
 				}
 				s.profiles[uid] = p
 			}
@@ -643,11 +1237,9 @@ func applySnapshotToProfile(p *model.LiveProfile, slot int, msg ExtMessage) {
 	if msg.HubMeta != nil {
 		p.HubMeta = *msg.HubMeta
 	}
-	if p.HubMeta.Placements == nil {
-		p.HubMeta.Placements = map[string]model.CarrierPlacement{}
-	}
-	if alias := strings.TrimSpace(p.HubMeta.Alias); alias != "" {
+	if alias := sanitizeAlias(p.HubMeta.Alias); alias != "" {
 		p.Alias = alias
+		p.HubMeta.Alias = alias
 	} else {
 		p.Alias = fmt.Sprintf("号%d", slot+1)
 	}
